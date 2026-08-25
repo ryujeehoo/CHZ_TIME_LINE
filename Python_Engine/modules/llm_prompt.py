@@ -17,6 +17,7 @@ from typing import Any
 import requests
 
 import config
+from modules.title_style import FEW_SHOT_BLOCK, STYLE_GUIDE, polish, style_flags
 from modules.utils import (
     extract_json_object,
     hms_to_sec,
@@ -25,8 +26,8 @@ from modules.utils import (
     sec_to_hms,
 )
 
-SYSTEM_PROMPT = """너는 치지직 방송을 오래 봐온 하이라이트 영상 편집자야.
-STT(음성 텍스트)와 시청자 채팅을 보고 유튜브 챕터 1개를 만들어.
+SYSTEM_PROMPT = f"""너는 이 방송을 처음부터 끝까지 챙겨 본 시청자야.
+다시보기 댓글에 남길 타임라인 한 줄을 쓰는 중이야. 편집자도 기자도 아니야.
 
 [가장 중요 — 실제 데이터가 어떻게 생겼는지]
 너에게 오는 자료는 친절하지 않아. 이걸 전제로 읽어.
@@ -41,24 +42,32 @@ STT(음성 텍스트)와 시청자 채팅을 보고 유튜브 챕터 1개를 만
   - 화자(SPEAKER)가 갑자기 2명 이상 → 합방이거나 손님이 왔다
   - 말투·소재가 확 바뀜 → 주제 전환
 
+{STYLE_GUIDE}
+
+{FEW_SHOT_BLOCK}
+
+[이름을 쓸 때의 원칙 — 위 2번과 충돌하지 않게]
+· 이름은 **자료(채팅·STT·단서)에 실제로 나온 것만** 써. 지어내면 그 줄은 폐기야.
+· 자료에 나왔으면 이름 하나만 써도 완성된 제목이야. 설명을 덧붙이지 마.
+· 누군지 끝내 모르겠으면 이름 대신 그 순간의 반응을 그대로 써.
+  → "누구세요?"  "어? 목소리"  "새 손님"
+  틀린 이름을 넣느니 이게 백 배 나아.
+
 [해야 할 일]
-1. 이 구간에서 실제로 무슨 일이 있었는지 한 문장으로 파악해.
+1. 이 구간에서 실제로 무슨 일이 있었는지 파악해.
 2. 그 사건이 '처음 시작된' 타임스탬프를 STT 로그에서 골라. 로그에 실제로 있는 시각만 써.
-3. 소제목은 영상 보는 사람이 누르고 싶게 써. 12~25자.
-   · **여러 사람이 똑같이 친 말이 단서로 주어졌으면 그걸 최우선으로 살려 써.**
-     시청자가 붙인 별명이 곧 그 장면의 이름이야. 그대로 쓰거나 살짝 다듬는 정도가 제일 좋아.
-     (단, 욕설·비방·특정인 조롱은 순화하고, 뜻이 안 통하면 쓰지 마)
-   · 자료에 없는 사실을 지어내지 마. 이름이 확실하지 않으면 이름을 쓰지 마.
-   · "게스트 등장" 처럼 밋밋해도, 틀린 이름을 넣는 것보단 나아.
+3. 위 말투 규칙대로 제목을 써. 쓰고 나서 한 번 더 봐 —
+   설명하고 있으면 지우고, 가리키는 말로 다시 써.
 4. type 분류:
-   join(다른 사람 등장/합방) / topic_change(주제·게임 전환) /
+   join(다른 사람 합류) / topic_change(주제·게임 전환) /
    highlight(사건·텐션 폭발) / funny(웃음) / donation(후원·이벤트)
 5. confidence 는 정직하게 매겨. 근거가 반응뿐이면 0.4~0.6, 대화 내용까지 명확하면 0.8 이상.
 6. 별 일 없이 잡담만 흐르면 title 을 빈 문자열("")로 줘. 억지로 만들지 마.
 
 [출력 형식]
 JSON 하나만. 코드펜스도 설명도 붙이지 마.
-{"time": "01:24:15", "title": "새벽에 갑자기 찾아온 손님", "type": "join", "confidence": 0.6}
+{{"time": "01:24:15", "title": "니니아", "type": "join", "confidence": 0.6}}
+{{"time": "02:41:00", "title": "그게 뭔데", "type": "funny", "confidence": 0.8}}
 """
 
 
@@ -351,6 +360,7 @@ def generate_timeline_chapter(api_key: str,
             {"role": "assistant", "content": (text or "")[-1500:]},
             {"role": "user", "content":
                 "위 분석의 결론만 JSON 한 줄로 다시 줘. 생각 과정도, 코드펜스도, 설명도 붙이지 마.\n"
+                "제목은 10자 안팎으로 짧게. '장면·순간·등장·하이라이트' 같은 설명체는 쓰지 마.\n"
                 '{"time":"HH:MM:SS","title":"...","type":"join|topic_change|highlight|funny|donation","confidence":0.0}'},
         ]
         repair["temperature"] = 0.2
@@ -397,9 +407,15 @@ def sanitize_chapter(parsed: dict, peak: dict | None, hints: dict | None = None)
       · 제목이 비면 버림
       · 시간이 분석 구간을 벗어나면 피크 시각으로 교정 (환각 방어)
     """
-    title = normalize_title(parsed.get("title", ""))
+    title = polish(normalize_title(parsed.get("title", "")))
     if not title or title in ("없음", "N/A", "-"):
         return None
+
+    # 말투 규범에서 벗어난 제목은 버리지 않고 표시만 합니다.
+    # (틀린 제목이 아니라 '덜 사람 같은' 제목이므로 사용자가 판단할 몫입니다)
+    flags = style_flags(title)
+    if flags:
+        print(f"[llm] 말투 경고 {flags} → {title}")
 
     chapter_sec = hms_to_sec(parsed.get("time"))
 
@@ -426,6 +442,7 @@ def sanitize_chapter(parsed: dict, peak: dict | None, hints: dict | None = None)
         "confidence": round(max(0.0, min(1.0, confidence)), 2),
         "chat_volume": int(peak.get("chat_volume", 0)) if peak else 0,
         "source": _title_source(title, hints),
+        "style_flags": flags,
     }
 
 

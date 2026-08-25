@@ -28,6 +28,7 @@ from modules.trigger_learner import (
     summarize_speakers,
 )
 from modules.task_store import TaskStore
+from modules.title_style import polish, style_flags, style_score
 from modules.utils import (
     dedupe_timeline,
     extract_json_object,
@@ -456,6 +457,96 @@ def test_task_store_cancel_and_history():
 
 
 # ==================================================================== 러너
+
+# ==================================================================== 말투 규범
+def test_polish_strips_explainer_tail_only_when_safe():
+    # 명사 뒤의 군더더기는 뗀다
+    assert polish("고래 발견 장면") == "고래 발견"
+    # 관형형 뒤는 떼면 말이 깨지므로 남긴다
+    assert polish("고래를 발견하는 장면") == "고래를 발견하는 장면"
+    # 표기 정리
+    assert polish('  "니니아"  ') == "니니아"
+    assert polish("1. 새벽텐션 ㅋㅋㅋㅋ") == "새벽텐션 ㅋㅋㅋㅋ"
+    assert polish("알겠어요, 망추네 씨.") == "알겠어요, 망추네 씨"
+    # 여운 표현은 살린다
+    assert polish("토트넘 4대0이라는데...? (3대0으로 종료)").endswith("(3대0으로 종료)")
+
+
+def test_style_flags_catch_llm_default_voice():
+    assert style_flags("니니아") == []
+    assert style_flags("고래다!") == []
+    assert any("설명체" in f for f in style_flags("게스트가 등장하는 장면"))
+    assert any("설명체" in f for f in style_flags("웃음이 터지는 순간"))
+    # 대사 통인용은 길어도 통과해야 한다 (정답 데이터에 실재하는 형태)
+    assert style_flags("얘들아 그거 알아? 대머리독수리는 대머리대머리수리야") == []
+
+
+def test_style_checker_accepts_real_human_titles():
+    """
+    사람이 쓴 정답 타임라인 113건을 검사기가 통과시켜야 한다.
+    오탐률이 5%를 넘으면 검사기 규칙이 현실과 어긋난 것이다.
+    """
+    import re
+    fixture = (Path(__file__).resolve().parent
+               / "fixtures" / "gt_14833297_계춘회_4주년.txt")
+    if not fixture.exists():
+        return  # 정답 데이터가 없는 환경에서는 건너뜀
+
+    pattern = re.compile(r"^(?:-\s*)?(?:\d+:)?\d{1,2}:\d{2}\s+(.*)$")
+    titles = []
+    for line in fixture.read_text(encoding="utf-8").splitlines():
+        match = pattern.match(line.strip())
+        if match and match.group(1).strip():
+            titles.append(match.group(1).strip())
+
+    assert len(titles) >= 100, f"정답 파싱이 덜 됨: {len(titles)}건"
+    flagged = [t for t in titles if style_flags(t)]
+    rate = len(flagged) / len(titles)
+    assert rate <= 0.05, (
+        f"검사기가 사람 제목 {len(flagged)}/{len(titles)}건({rate:.1%})을 오탐. "
+        f"예: {flagged[:3]}"
+    )
+    assert sum(style_score(t) for t in titles) / len(titles) >= 0.95
+
+
+def test_generate_titles_passes_keypool_not_executor():
+    """
+    회귀: _generate_titles 안에서 KeyPool 변수명이 ThreadPoolExecutor 에 가려지면
+    실행 시점에 executor 객체가 API 키 자리로 넘어가 401 이 나고 전량 실패한다.
+    """
+    from modules import pipeline
+    import inspect
+
+    source = inspect.getsource(pipeline._generate_titles)
+    assert "as executor:" in source, "executor 변수명이 pool 로 되돌아갔습니다"
+    assert "key_pool" in source, "KeyPool 변수명이 key_pool 이 아닙니다"
+
+    # 클로저가 실제로 KeyPool 을 넘기는지 확인
+    captured = {}
+
+    def fake_generate(api_key, *args, **kwargs):
+        captured["api_key"] = api_key
+        return None
+
+    original = pipeline.llm_prompt.generate_timeline_chapter
+    pipeline.llm_prompt.generate_timeline_chapter = fake_generate
+    try:
+        task = pipeline.store.create("https://chzzk.naver.com/video/1", "1")
+        peak = {"start_sec": 0, "end_sec": 60, "peak_sec": 30, "chat_volume": 5}
+        stt = {0: {"peak": peak, "dialogue": [{"time_sec": 1, "speaker": "S1", "text": "안녕"}]}}
+        pipeline._generate_titles(
+            task.task_id, stt, [], "key-a,key-b", "nvidia", None, lambda: False,
+        )
+    finally:
+        pipeline.llm_prompt.generate_timeline_chapter = original
+
+    assert "api_key" in captured, "work() 가 호출되지 않았습니다"
+    assert isinstance(captured["api_key"], pipeline.llm_prompt.KeyPool), (
+        f"API 키 자리에 {type(captured['api_key']).__name__} 가 넘어갔습니다 "
+        "— 변수 섀도잉이 되살아났습니다"
+    )
+
+
 def main() -> int:
     tests = [(name, fn) for name, fn in sorted(globals().items())
              if name.startswith("test_") and callable(fn)]

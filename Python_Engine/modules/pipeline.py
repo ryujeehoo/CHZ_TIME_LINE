@@ -19,7 +19,8 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 
 import config
-from modules import chat_crawler, downloader, llm_prompt, stt_engine, trigger_learner
+from modules import (chat_crawler, downloader, llm_prompt, stt_engine,
+                     title_style, trigger_learner)
 from modules.chzzk_api import fetch_video_meta
 from modules.task_store import store
 from modules.utils import dedupe_timeline, parse_video_no, sec_to_hms
@@ -96,6 +97,15 @@ def run_pipeline(task_id: str, vod_url: str, api_key: str,
             return
         store.log(task_id, f"하이라이트 후보 {len(peaks)}개 선별 완료")
 
+        # 사람이 쓴 정답 타임라인의 밀도(시간당 12.5개)와 비교해서 알려줍니다.
+        # 개수 상한을 낮게 잡아두면 놓치는 구간이 많다는 걸 미리 보여주기 위함입니다.
+        expected = title_style.expected_peak_count(meta.get("duration_sec", 0))
+        if expected and len(peaks) < expected * 0.6:
+            store.log(task_id,
+                      f"참고: 이 길이면 사람은 보통 {expected}개쯤 찍습니다 "
+                      f"(현재 {len(peaks)}개 · 약 {len(peaks)/expected*100:.0f}% 커버). "
+                      f"더 촘촘히 원하면 설정의 '최대 타임라인' 값을 올리세요.")
+
         # ---------------------------------------------------- 2단계: 오디오
         store.set_step(task_id, 2, "오디오 다운로드를 시작합니다...")
         guard()
@@ -152,7 +162,10 @@ def _generate_titles(task_id, stt_results, chat_log, api_key, provider, model, c
     done = 0
 
     # 키를 여러 개 넣었으면 하나의 풀로 묶어 모든 스레드가 공유합니다.
-    pool = llm_prompt.KeyPool(llm_prompt._as_key_list(api_key))
+    # ⚠️ 이름을 executor 와 겹치게 두면 안 됩니다. work() 가 클로저로 이 변수를 읽는데,
+    #    with 문에서 같은 이름을 재바인딩하면 실행 시점에 executor 가 API 키 자리로
+    #    넘어가 401 이 나고 모든 키가 죽은 것으로 처리됩니다. (실측으로 확인)
+    key_pool = llm_prompt.KeyPool(llm_prompt._as_key_list(api_key))
 
     def work(entry: dict):
         peak = entry["peak"]
@@ -169,12 +182,12 @@ def _generate_titles(task_id, stt_results, chat_log, api_key, provider, model, c
             "title_candidates": trigger_learner.extract_title_candidates(sliced),
         }
         return llm_prompt.generate_timeline_chapter(
-            pool, dialogue, sliced, peak, provider, model, hints
+            key_pool, dialogue, sliced, peak, provider, model, hints
         )
 
-    with ThreadPoolExecutor(max_workers=max(1, config.LLM_CONCURRENCY)) as pool:
+    with ThreadPoolExecutor(max_workers=max(1, config.LLM_CONCURRENCY)) as executor:
         # 전부 제출해 병렬로 돌리고, 수집은 시간순으로 하여 진행률이 자연스럽게 올라가게 합니다.
-        futures = {pool.submit(work, entry): entry for entry in items}
+        futures = {executor.submit(work, entry): entry for entry in items}
 
         for future, entry in futures.items():
             if cancelled():
