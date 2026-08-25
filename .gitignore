@@ -1,0 +1,40 @@
+# ── 비밀 정보 (절대 커밋 금지) ────────────────────────────
+.env
+*.env
+!.env.example
+Python_Engine/streamers.txt
+
+# ── 실행 중 생기는 큰 파일 / 산출물 ──────────────────────
+Python_Engine/temp_audio/
+Python_Engine/cache/
+Python_Engine/logs/
+Python_Engine/learned_streamers.json
+Python_Engine/model_probe_result.json
+*.wav
+*.mp3
+*.m4a
+*.webm
+
+# ── 파이썬 ────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ── PyInstaller 빌드 산출물 ──────────────────────────────
+build/
+dist/
+*.spec
+
+# ── 에디터 / OS ──────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
+.DS_Store

@@ -1,0 +1,44 @@
+{
+  "manifest_version": 3,
+  "name": "치지직 AI 타임라인 추출기",
+  "version": "2.0.0",
+  "description": "치지직 다시보기(VOD)의 하이라이트 타임라인을 AI로 자동 추출합니다.",
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "*://chzzk.naver.com/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "AI 타임라인 설정",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": ["*://chzzk.naver.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["styles.css", "icons/*"],
+      "matches": ["*://chzzk.naver.com/*"]
+    }
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

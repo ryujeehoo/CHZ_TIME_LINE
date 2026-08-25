@@ -1,0 +1,368 @@
+"""
+test_core.py - 무거운 의존성(torch/whisperx/ffmpeg) 없이 도는 핵심 로직 테스트
+
+실행:
+    python tests/test_core.py          # pytest 없이도 실행됨
+    pytest tests/                      # pytest가 있으면 이것도 가능
+"""
+from __future__ import annotations
+
+import json
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+from modules.chat_crawler import _merge_adjacent, _parse_chat_item, analyze_chat_peaks, slice_chat_around
+from modules.llm_prompt import RateLimiter, sanitize_chapter
+from modules.task_store import TaskStore
+from modules.utils import (
+    dedupe_timeline,
+    extract_json_object,
+    hms_to_sec,
+    normalize_title,
+    normalize_type,
+    parse_video_no,
+    sec_to_hms,
+    similarity,
+)
+
+
+# ==================================================================== utils
+def test_time_conversion():
+    assert sec_to_hms(0) == "00:00:00"
+    assert sec_to_hms(5055) == "01:24:15"
+    assert sec_to_hms(43510) == "12:05:10"
+    assert sec_to_hms(-5) == "00:00:00"          # 음수 방어
+    assert sec_to_hms(None) == "00:00:00"
+
+    assert hms_to_sec("01:24:15") == 5055
+    assert hms_to_sec("04:10") == 250            # MM:SS
+    assert hms_to_sec("90") == 90
+    assert hms_to_sec("1시간 2분 3초") == 3723    # 한국어 표기
+    assert hms_to_sec("헛소리") == 0              # 파싱 실패 -> 0
+    assert hms_to_sec(None) == 0
+
+    # 왕복 변환이 값을 보존해야 함
+    for sec in (0, 59, 60, 3599, 3600, 43199):
+        assert hms_to_sec(sec_to_hms(sec)) == sec
+
+
+def test_extract_json_object():
+    # 코드펜스로 감싼 경우 (LLM이 자주 하는 짓)
+    assert extract_json_object('```json\n{"a": 1}\n```') == {"a": 1}
+    # 앞뒤 잡담
+    assert extract_json_object('네 알겠습니다! {"time":"01:00:00"} 이상입니다')["time"] == "01:00:00"
+    # 문자열 안에 중괄호가 있어도 균형을 정확히 셈
+    assert extract_json_object('{"t":"}{","x":1}')["x"] == 1
+    # 중첩 객체
+    assert extract_json_object('{"a":{"b":{"c":2}}}')["a"]["b"]["c"] == 2
+    # 앞쪽에 깨진 JSON이 있어도 뒤의 온전한 것을 찾아냄
+    assert extract_json_object('{깨짐 {"ok": true}')["ok"] is True
+    # 추론형 모델의 <think> 블록 뒤 JSON
+    assert extract_json_object('<think>음... 시간은</think>\n{"title":"x"}')["title"] == "x"
+    assert extract_json_object("JSON 없음") is None
+    assert extract_json_object("") is None
+
+
+def test_parse_video_no():
+    assert parse_video_no("https://chzzk.naver.com/video/1234567") == "1234567"
+    assert parse_video_no("https://chzzk.naver.com/video/1234567?tab=chat") == "1234567"
+    assert parse_video_no("1234567") == "1234567"
+    assert parse_video_no("https://chzzk.naver.com/live/abc") is None
+    assert parse_video_no("") is None
+
+
+def test_normalize():
+    assert normalize_title('  "제목: 개웃긴 장면"  ') == "개웃긴 장면"
+    assert normalize_title("여러\n줄\t공백") == "여러 줄 공백"
+    assert len(normalize_title("가" * 100)) <= 60
+    assert normalize_type("member_join") == "join"
+    assert normalize_type("TOPIC-CHANGE") == "topic_change"
+    assert normalize_type("이상한값") == "highlight"       # 모르는 값은 안전한 기본값
+
+
+def test_dedupe_timeline():
+    items = [
+        {"time": "01:00:00", "title": "공포게임 시작"},
+        {"time": "01:00:30", "title": "완전 다른 사건"},   # 30초 차 -> 중복 처리
+        {"time": "02:00:00", "title": "공포게임 시작함"},   # 제목 유사 -> 중복 처리
+        {"time": "03:00:00", "title": "노래방 타임"},
+    ]
+    result = dedupe_timeline(items)
+    assert [i["time"] for i in result] == ["01:00:00", "03:00:00"]
+    assert similarity("공포게임 시작", "공포게임 시작함") > 0.7
+
+
+# ==================================================================== 채팅 파싱
+def test_parse_chat_item():
+    # 치지직 실제 응답 형태 (profile이 JSON 문자열로 옴)
+    raw = {
+        "playerMessageTime": 5055000,
+        "content": "ㅋㅋㅋㅋ 레전드",
+        "profile": json.dumps({"nickname": "테스트유저", "userIdHash": "abc"}),
+    }
+    parsed = _parse_chat_item(raw)
+    assert parsed["sec"] == 5055
+    assert parsed["minute"] == 84
+    assert parsed["time"] == "01:24:15"
+    assert parsed["author"] == "테스트유저"
+    assert parsed["content"] == "ㅋㅋㅋㅋ 레전드"
+
+    # profile이 이미 dict인 변형
+    assert _parse_chat_item({"playerMessageTime": 0, "content": "x",
+                             "profile": {"nickname": "딕트유저"}})["author"] == "딕트유저"
+    # 구버전 필드명(videoOffset/message)도 흡수
+    assert _parse_chat_item({"videoOffset": 60000, "message": "구형"})["sec"] == 60
+    # 닉네임 없으면 익명
+    assert _parse_chat_item({"playerMessageTime": 0, "content": "x"})["author"] == "익명"
+    # 빈 메시지/잘못된 타입은 버림
+    assert _parse_chat_item({"playerMessageTime": 0, "content": "   "}) is None
+    assert _parse_chat_item({"playerMessageTime": 0}) is None
+    assert _parse_chat_item("문자열") is None
+    # 시간이 깨져도 죽지 않음
+    assert _parse_chat_item({"playerMessageTime": "이상함", "content": "x"})["sec"] == 0
+
+
+# ==================================================================== 피크 탐지
+def make_chat(minute: int, count: int, text: str = "그렇구나 잘하고 있네"):
+    """특정 분에 count개의 채팅을 생성합니다."""
+    return [
+        {"offset_ms": minute * 60000 + i, "sec": minute * 60, "minute": minute,
+         "time": sec_to_hms(minute * 60), "author": f"유저{i}", "content": text}
+        for i in range(count)
+    ]
+
+
+def test_analyze_chat_peaks_finds_spike():
+    chat = []
+    for m in range(60):                      # 60분간 잔잔하게 분당 10개
+        chat += make_chat(m, 10)
+    chat += make_chat(30, 200, "ㅋㅋㅋㅋㅋ 레전드 미쳤다")   # 30분에 폭발
+
+    peaks = analyze_chat_peaks(chat)
+    minutes = [p["minute"] for p in peaks]
+    assert 30 in minutes, f"급증 구간을 못 잡음: {minutes}"
+
+    spike = next(p for p in peaks if p["minute"] == 30)
+    assert spike["chat_volume"] >= 200
+    assert spike["spike_ratio"] > 2.5
+    assert spike["start_sec"] == 30 * 60 - 60         # 기본 lead 60초
+    assert spike["end_sec"] == spike["start_sec"] + 240
+
+
+def test_analyze_chat_peaks_detects_join():
+    chat = []
+    for m in range(30):
+        chat += make_chat(m, 10)
+    chat += make_chat(15, 12, "뚜띠 왔다 탬탬도 있네")     # 스트리머 2명 언급
+
+    peaks = analyze_chat_peaks(chat)
+    join = [p for p in peaks if p["type"] == "join"]
+    assert join, "합방 신호를 못 잡음"
+    assert set(join[0]["mentions"]) >= {"뚜띠", "탬탬"}
+
+
+def test_peak_merge_debounce():
+    """12·13·14분처럼 연속으로 터진 피크는 하나로 합쳐져야 합니다."""
+    peaks = [
+        {"minute": 12, "peak_sec": 720, "type": "highlight", "chat_volume": 100,
+         "laugh_count": 10, "mentions": [], "score": 3.0, "spike_ratio": 3.0},
+        {"minute": 13, "peak_sec": 780, "type": "join", "chat_volume": 150,
+         "laugh_count": 20, "mentions": ["뚜띠"], "score": 5.0, "spike_ratio": 4.0},
+        {"minute": 14, "peak_sec": 840, "type": "highlight", "chat_volume": 90,
+         "laugh_count": 5, "mentions": [], "score": 2.0, "spike_ratio": 2.6},
+        {"minute": 40, "peak_sec": 2400, "type": "funny", "chat_volume": 80,
+         "laugh_count": 30, "mentions": [], "score": 4.0, "spike_ratio": 2.8},
+    ]
+    merged = _merge_adjacent(peaks, gap=4)
+    assert len(merged) == 2, f"병합 실패: {[m['minute'] for m in merged]}"
+    first = merged[0]
+    assert first["minute"] == 13          # 점수 최고인 분이 대표
+    assert first["type"] == "join"        # 그룹 내 합방 신호 우선
+    assert first["merged_count"] == 3
+    assert first["chat_volume"] == 150
+
+
+def test_merge_does_not_chain_runaway():
+    """
+    회귀 방지: 채팅이 계속 활발해 모든 분이 후보가 되면,
+    예전 로직은 전부 하나로 이어붙여 방송 전체를 챕터 1개로 만들어버렸습니다.
+    """
+    peaks = [
+        {"minute": m, "peak_sec": m * 60, "type": "highlight", "chat_volume": 50,
+         "laugh_count": 5, "mentions": [], "score": 3.0, "spike_ratio": 3.0}
+        for m in range(120)                       # 120분 내내 연속 후보
+    ]
+    merged = _merge_adjacent(peaks, gap=4)
+    assert len(merged) >= 20, f"연속 후보가 통째로 뭉개짐: {len(merged)}개"
+    spans = [g["minute"] for g in merged]
+    assert max(spans) - min(spans) > 100, "결과가 방송 전체에 퍼져 있어야 함"
+
+
+def test_arrival_detection_without_names():
+    """이름이 안 나와도 '오 왔네 / 누구임?' 이 몰리면 등장으로 잡아야 합니다."""
+    chat = [c for m in range(40) for c in make_chat(m, 20)]
+    chat += make_chat(20, 5, "오 왔네")
+    chat += make_chat(20, 5, "누구임?")
+    chat += make_chat(20, 4, "ㅎㅇ")
+    chat += make_chat(20, 3, "어? 목소리")
+
+    peaks = analyze_chat_peaks(chat)
+    target = [p for p in peaks if p["minute"] == 20]
+    assert target, "등장 반응 구간을 못 잡음"
+    assert target[0]["type"] == "join"
+    assert target[0]["arrival_count"] >= 6
+    assert target[0]["named"] is False          # 이름 없이 잡은 것
+
+
+def test_max_peaks_and_sensitivity():
+    chat = []
+    for m in range(200):
+        chat += make_chat(m, 5)
+        if m % 10 == 0:                                   # 20번의 급증
+            chat += make_chat(m, 120, "ㅋㅋㅋ 대박 레전드")
+
+    capped = analyze_chat_peaks(chat, max_peaks=5)
+    assert len(capped) <= 5
+    assert capped == sorted(capped, key=lambda p: p["peak_sec"]), "결과가 시간순이 아님"
+
+    strict = analyze_chat_peaks(chat, max_peaks=100, sensitivity=0.5)
+    loose = analyze_chat_peaks(chat, max_peaks=100, sensitivity=2.0)
+    assert len(loose) >= len(strict), "민감도를 올렸는데 결과가 줄어듦"
+
+
+def test_custom_chunk_params():
+    """패널 설정의 구간 길이/앞 여유가 실제로 반영되어야 합니다."""
+    chat = [c for m in range(40) for c in make_chat(m, 10)]
+    chat += make_chat(20, 200, "ㅋㅋㅋ 미쳤다")
+
+    peaks = analyze_chat_peaks(chat, chunk_lead=30, chunk_duration=600)
+    target = next(p for p in peaks if p["minute"] == 20)
+    assert target["start_sec"] == 20 * 60 - 30
+    assert target["duration_sec"] == 600
+    assert target["end_sec"] == target["start_sec"] + 600
+
+    # 영상 시작 부분이면 음수로 내려가지 않아야 함
+    early = analyze_chat_peaks(make_chat(0, 5) + make_chat(1, 300, "ㅋㅋㅋ"),
+                               chunk_lead=300)
+    assert all(p["start_sec"] >= 0 for p in early)
+
+
+def test_slice_chat_around():
+    chat = [c for m in range(100) for c in make_chat(m, 3)]
+    window = slice_chat_around(chat, 600, 840)          # 10분~14분
+    assert window and all(600 <= c["sec"] <= 840 for c in window)
+
+    big = [{"sec": i, "content": "x", "author": "a", "time": "00:00:00"} for i in range(5000)]
+    assert len(slice_chat_around(big, 0, 5000, limit=100)) == 100   # 샘플링 상한
+
+
+def test_empty_input_is_safe():
+    assert analyze_chat_peaks([]) == []
+    assert _merge_adjacent([], 4) == []
+    assert slice_chat_around([], 0, 100) == []
+
+
+# ==================================================================== LLM 후처리
+def test_sanitize_chapter_corrects_hallucinated_time():
+    peak = {"start_sec": 4920, "end_sec": 5160, "peak_sec": 4980, "chat_volume": 300}
+
+    # 구간 안의 정상 응답 -> 그대로 사용
+    ok = sanitize_chapter({"time": "01:23:00", "title": "합방 시작", "type": "join"}, peak)
+    assert ok["time"] == "01:23:00" and ok["type"] == "join"
+
+    # 구간을 벗어난 환각 시간 -> 피크 시각으로 교정
+    fixed = sanitize_chapter({"time": "09:99:99", "title": "말도 안 되는 시간"}, peak)
+    assert fixed["time_sec"] == 4980
+    fixed2 = sanitize_chapter({"time": "00:00:10", "title": "너무 이른 시간"}, peak)
+    assert fixed2["time_sec"] == 4980
+
+    # 제목이 비면 버림
+    assert sanitize_chapter({"time": "01:23:00", "title": ""}, peak) is None
+    assert sanitize_chapter({"time": "01:23:00", "title": "없음"}, peak) is None
+
+    # confidence 범위 보정
+    assert sanitize_chapter({"time": "01:23:00", "title": "x", "confidence": 9}, peak)["confidence"] == 1.0
+    assert sanitize_chapter({"time": "01:23:00", "title": "x", "confidence": "이상"}, peak)["confidence"] == 0.7
+
+
+def test_rate_limiter():
+    limiter = RateLimiter(rpm=3)
+    started = time.monotonic()
+    for _ in range(3):
+        limiter.acquire()
+    assert time.monotonic() - started < 0.2, "한도 내 요청이 지연됨"
+    assert len(limiter._hits) == 3
+
+
+# ==================================================================== 진행률
+def test_task_store_progress_is_monotonic():
+    store = TaskStore()
+    task = store.create("https://chzzk.naver.com/video/1", "1")
+
+    seen = []
+    for step in (1, 2, 3, 4):
+        store.set_step(task.task_id, step)
+        for ratio in (0.0, 0.5, 1.0):
+            store.set_progress(task.task_id, f"{step}단계", ratio)
+            seen.append(store.get(task.task_id).progress)
+
+    assert seen == sorted(seen), f"진행률이 역행함: {seen}"
+    assert 0.99 <= seen[-1] <= 1.0
+
+    store.finish(task.task_id, {"timeline": []})
+    done = store.get(task.task_id).to_dict()
+    assert done["status"] == "success" and done["percent"] == 100.0
+
+
+def test_task_store_cancel_and_history():
+    store = TaskStore()
+    task = store.create("https://chzzk.naver.com/video/9", "9")
+    assert store.find_active_by_video("9") is task      # 중복 실행 방지용 조회
+    assert store.cancel(task.task_id) is True
+    assert store.is_cancelled(task.task_id) is True
+    store.fail(task.task_id, "중단")
+    assert store.get(task.task_id).status == "cancelled"
+    assert store.cancel(task.task_id) is False          # 끝난 작업은 취소 불가
+    assert store.find_active_by_video("9") is None
+
+
+# ==================================================================== 러너
+def main() -> int:
+    tests = [(name, fn) for name, fn in sorted(globals().items())
+             if name.startswith("test_") and callable(fn)]
+    passed, failed = 0, []
+
+    print("=" * 66)
+    print(f"  단위 테스트 {len(tests)}개 실행")
+    print("=" * 66)
+
+    for name, fn in tests:
+        try:
+            fn()
+            print(f"  ✅ {name}")
+            passed += 1
+        except AssertionError as exc:
+            print(f"  ❌ {name}\n       {exc}")
+            failed.append(name)
+        except Exception as exc:
+            print(f"  💥 {name}\n       {type(exc).__name__}: {exc}")
+            failed.append(name)
+
+    print("=" * 66)
+    print(f"  통과 {passed} / 전체 {len(tests)}")
+    if failed:
+        print(f"  실패: {', '.join(failed)}")
+    print("=" * 66)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

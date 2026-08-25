@@ -1,0 +1,340 @@
+"""
+chat_crawler.py - [1단계 뇌] 치지직 VOD 채팅 수집 + 피크(Peak) 구간 탐지
+
+핵심 전략:
+  12시간짜리 영상을 통째로 AI에 넣으면 비용/시간이 폭발하므로,
+  "채팅이 평소보다 폭발한 순간"만 수학적으로 골라내어 그 구간만 정밀 분석합니다.
+
+pandas 없이 순수 파이썬으로 통계를 계산합니다.
+(PyInstaller 용량 절감 + 설치 실패 리스크 감소)
+"""
+from __future__ import annotations
+
+import json
+import re
+import time
+from typing import Callable
+
+import requests
+
+import config
+from modules.chzzk_api import create_session
+from modules.utils import sec_to_hms
+
+ProgressFn = Callable[[str, float], None]
+
+
+def _noop(_message: str, _ratio: float) -> None:
+    pass
+
+
+# ==================================================================== 수집
+def fetch_chzzk_chat(video_no: str,
+                     duration_sec: int = 0,
+                     progress: ProgressFn | None = None,
+                     should_cancel: Callable[[], bool] | None = None) -> list[dict]:
+    """
+    치지직 다시보기 채팅을 처음부터 끝까지 수집합니다.
+
+    페이징은 playerMessageTime(영상 재생 위치, ms) 커서 방식입니다.
+      GET /service/v1/videos/{videoNo}/chats?playerMessageTime={ms}&previousVideoChatSize=0
+    응답의 content.nextPlayerMessageTime 이 다음 커서이며, None이면 종료입니다.
+    """
+    progress = progress or _noop
+    should_cancel = should_cancel or (lambda: False)
+
+    session = create_session()
+    url = f"{config.CHZZK_API_BASE}/service/v1/videos/{video_no}/chats"
+
+    chat_log: list[dict] = []
+    seen: set[tuple] = set()
+    cursor = 0
+    pages = 0
+    consecutive_errors = 0
+
+    while pages < config.CHAT_MAX_PAGES:
+        if should_cancel():
+            break
+
+        params = {"playerMessageTime": cursor, "previousVideoChatSize": 0}
+        try:
+            response = session.get(url, params=params, timeout=10)
+        except requests.RequestException as exc:
+            consecutive_errors += 1
+            if consecutive_errors >= config.CHAT_MAX_RETRY:
+                print(f"[chat] 네트워크 오류로 수집 중단: {exc}")
+                break
+            time.sleep(1.5 * consecutive_errors)
+            continue
+
+        if response.status_code == 429:      # 과도한 요청 -> 잠시 쉬고 재시도
+            time.sleep(3.0)
+            continue
+        if response.status_code != 200:
+            print(f"[chat] 응답 코드 {response.status_code} - 수집 종료")
+            break
+
+        try:
+            content = (response.json() or {}).get("content") or {}
+        except ValueError:
+            break
+
+        consecutive_errors = 0
+        items = content.get("videoChats") or content.get("chats") or []
+
+        for raw in items:
+            parsed = _parse_chat_item(raw)
+            if parsed is None:
+                continue
+            key = (parsed["offset_ms"], parsed["author"], parsed["content"])
+            if key in seen:
+                continue
+            seen.add(key)
+            chat_log.append(parsed)
+
+        next_cursor = content.get("nextPlayerMessageTime")
+        if next_cursor is None:
+            break
+        try:
+            next_cursor = int(next_cursor)
+        except (TypeError, ValueError):
+            break
+        if next_cursor <= cursor:            # 커서가 안 늘면 무한루프 -> 종료
+            break
+        cursor = next_cursor
+
+        pages += 1
+        if pages % 10 == 0:
+            ratio = min(0.98, cursor / (duration_sec * 1000)) if duration_sec else 0.0
+            progress(
+                f"채팅 수집 중... {sec_to_hms(cursor / 1000)} 지점 ({len(chat_log):,}개)",
+                ratio,
+            )
+
+        if config.CHAT_REQUEST_DELAY > 0:
+            time.sleep(config.CHAT_REQUEST_DELAY)
+
+    chat_log.sort(key=lambda c: c["offset_ms"])
+    progress(f"채팅 수집 완료 ({len(chat_log):,}개)", 1.0)
+    return chat_log
+
+
+def _parse_chat_item(raw: dict) -> dict | None:
+    """치지직 채팅 1건을 내부 표준 스키마로 변환합니다."""
+    if not isinstance(raw, dict):
+        return None
+
+    message = raw.get("content") or raw.get("message") or ""
+    if not isinstance(message, str) or not message.strip():
+        return None
+
+    offset_ms = raw.get("playerMessageTime")
+    if offset_ms is None:
+        offset_ms = raw.get("videoOffset", 0)
+    try:
+        offset_ms = max(0, int(offset_ms))
+    except (TypeError, ValueError):
+        offset_ms = 0
+
+    nickname = raw.get("nickname")
+    if not nickname:
+        profile = raw.get("profile")
+        if isinstance(profile, str) and profile.strip().startswith("{"):
+            try:
+                profile = json.loads(profile)
+            except json.JSONDecodeError:
+                profile = None
+        if isinstance(profile, dict):
+            nickname = profile.get("nickname")
+
+    offset_sec = offset_ms // 1000
+    return {
+        "offset_ms": offset_ms,
+        "sec": offset_sec,
+        "minute": offset_sec // 60,
+        "time": sec_to_hms(offset_sec),
+        "author": nickname or "익명",
+        "content": message.strip(),
+    }
+
+
+# ==================================================================== 분석
+_LAUGH_RE = re.compile(config.LAUGH_PATTERN)
+_ARRIVAL_RE = re.compile(config.ARRIVAL_PATTERN)
+
+
+def analyze_chat_peaks(chat_log: list[dict],
+                       max_peaks: int | None = None,
+                       sensitivity: float = 1.0,
+                       chunk_lead: int | None = None,
+                       chunk_duration: int | None = None,
+                       extra_aliases: dict[str, list[str]] | None = None) -> list[dict]:
+    """
+    분당 채팅 통계를 내고 '평소보다 튄 구간'을 피크로 추출합니다.
+
+    sensitivity: 1.0이 기본. 값이 클수록 임계값이 완화되어 더 많이 잡습니다.
+
+    반환 항목은 문자열이 아니라 '초 단위 정수'를 기준으로 삼습니다.
+    (기존 코드의 시간 문자열 파싱 오류를 원천 차단)
+    """
+    if not chat_log:
+        return []
+
+    max_peaks = max_peaks or config.MAX_PEAKS
+    sensitivity = max(0.3, min(3.0, float(sensitivity or 1.0)))
+    chunk_lead = config.CHUNK_LEAD_SEC if chunk_lead is None else max(0, int(chunk_lead))
+    chunk_duration = (config.CHUNK_DURATION_SEC if chunk_duration is None
+                      else max(30, int(chunk_duration)))
+    aliases = dict(config.load_streamer_aliases())
+    if extra_aliases:
+        aliases.update(extra_aliases)      # 학습으로 새로 알게 된 이름
+
+    # ---- 분당 집계 -------------------------------------------------
+    last_minute = max(c["minute"] for c in chat_log)
+    size = last_minute + 1
+    counts = [0] * size
+    laughs = [0] * size
+    mentions = [0] * size
+    arrivals = [0] * size
+    mentioned_names: list[set[str]] = [set() for _ in range(size)]
+
+    for chat in chat_log:
+        m = chat["minute"]
+        text = chat["content"]
+        counts[m] += 1
+        if _LAUGH_RE.search(text):
+            laughs[m] += 1
+        # 실제 채팅은 "오 왔네", "누구임?" 처럼 짧고 정보가 없습니다.
+        # 한 줄로는 의미 없지만 이런 반응이 몰리면 누가 등장한 것입니다.
+        if _ARRIVAL_RE.search(text):
+            arrivals[m] += 1
+        # 시청자는 정식 이름 대신 별칭을 쓰므로 별칭까지 훑습니다.
+        for canonical, keywords in aliases.items():
+            if any(keyword in text for keyword in keywords):
+                mentions[m] += 1
+                mentioned_names[m].add(canonical)
+
+    # ---- 이동평균 (직전 N분 평균) ----------------------------------
+    window = max(1, config.PEAK_MA_WINDOW)
+    moving_avg: list[float] = []
+    running = 0
+    for i, value in enumerate(counts):
+        running += value
+        if i >= window:
+            running -= counts[i - window]
+        moving_avg.append(running / min(i + 1, window))
+
+    overall_avg = sum(counts) / size if size else 0.0
+
+    # ---- 임계값 (sensitivity로 완화/강화) ---------------------------
+    ratio_th = config.PEAK_SPIKE_RATIO / sensitivity
+    min_chats_th = max(3, int(config.PEAK_MIN_CHATS / sensitivity))
+    laugh_th = max(3, int(config.PEAK_LAUGH_THRESHOLD / sensitivity))
+    mention_th = max(1, int(round(config.PEAK_MENTION_THRESHOLD / sensitivity)))
+
+    arrival_ratio_th = config.ARRIVAL_RATIO_THRESHOLD / sensitivity
+    arrival_min = max(2, int(config.ARRIVAL_MIN_COUNT / sensitivity))
+
+    candidates: list[dict] = []
+    for minute, count in enumerate(counts):
+        # 방송 초반처럼 표본이 적을 때 과민반응하지 않도록 바닥값을 둡니다.
+        baseline = max(moving_avg[minute], overall_avg * 0.3, 1.0)
+
+        arrival_ratio = arrivals[minute] / count if count else 0.0
+
+        is_spike = count > baseline * ratio_th and count >= min_chats_th
+        is_laugh = laughs[minute] >= laugh_th
+        is_named = mentions[minute] >= mention_th and len(mentioned_names[minute]) >= 1
+        # 이름이 안 나와도 "오 왔네 / 누구임?" 이 몰리면 등장으로 봅니다.
+        is_arrival = arrivals[minute] >= arrival_min and arrival_ratio >= arrival_ratio_th
+        is_join = is_named or is_arrival
+
+        if not (is_spike or is_laugh or is_join):
+            continue
+
+        score = (count / baseline) + (laughs[minute] / max(count, 1)) * 2.0
+        if is_named:
+            score += 1.5          # 이름까지 나오면 확실도가 높음
+        elif is_arrival:
+            score += 1.0
+
+        candidates.append({
+            "minute": minute,
+            "peak_sec": minute * 60,
+            "type": "join" if is_join else ("funny" if is_laugh else "highlight"),
+            "chat_volume": count,
+            "laugh_count": laughs[minute],
+            "arrival_count": arrivals[minute],
+            "arrival_ratio": round(arrival_ratio, 3),
+            "mentions": sorted(mentioned_names[minute]),
+            "named": is_named,
+            "score": round(score, 3),
+            "spike_ratio": round(count / baseline, 2),
+        })
+
+    merged = _merge_adjacent(candidates, gap=config.PEAK_MERGE_GAP_MIN)
+
+    # 점수 상위 N개만 남기고 다시 시간순 정렬 (STT/LLM 비용 상한)
+    merged.sort(key=lambda p: p["score"], reverse=True)
+    selected = merged[:max_peaks]
+    selected.sort(key=lambda p: p["peak_sec"])
+
+    for peak in selected:
+        peak["start_sec"] = max(0, peak["peak_sec"] - chunk_lead)
+        peak["duration_sec"] = chunk_duration
+        peak["end_sec"] = peak["start_sec"] + chunk_duration
+        peak["time"] = sec_to_hms(peak["peak_sec"])
+    return selected
+
+
+def _merge_adjacent(peaks: list[dict], gap: int) -> list[dict]:
+    """
+    연속/근접한 분(minute) 피크를 하나로 묶습니다. (디바운싱)
+    12분·13분·14분이 동시에 터졌다면 점수가 가장 높은 분을 대표로 씁니다.
+
+    ⚠️ 기준은 '그룹의 시작점'입니다. 직전 피크를 기준으로 삼으면 채팅이 계속
+    활발한 구간에서 12→13→14→…→200분이 줄줄이 이어붙어 방송 전체가
+    챕터 1개로 뭉개집니다. 시작점 기준이면 그룹 폭이 항상 gap 이내로 제한됩니다.
+    """
+    if not peaks:
+        return []
+
+    peaks = sorted(peaks, key=lambda p: p["minute"])
+    groups: list[list[dict]] = [[peaks[0]]]
+    for peak in peaks[1:]:
+        if peak["minute"] - groups[-1][0]["minute"] <= gap:
+            groups[-1].append(peak)
+        else:
+            groups.append([peak])
+
+    merged: list[dict] = []
+    for group in groups:
+        best = dict(max(group, key=lambda p: p["score"]))
+        best["chat_volume"] = max(p["chat_volume"] for p in group)
+        best["laugh_count"] = max(p["laugh_count"] for p in group)
+        best["arrival_count"] = max(p.get("arrival_count", 0) for p in group)
+        best["score"] = round(max(p["score"] for p in group), 3)
+        best["merged_count"] = len(group)
+        # 그룹 내에 합방 신호가 하나라도 있으면 join 을 우선합니다.
+        if any(p["type"] == "join" for p in group):
+            best["type"] = "join"
+            best["named"] = any(p.get("named") for p in group)
+            names: set[str] = set()
+            for p in group:
+                names.update(p.get("mentions") or [])
+            best["mentions"] = sorted(names)
+        merged.append(best)
+    return merged
+
+
+def slice_chat_around(chat_log: list[dict], start_sec: int, end_sec: int,
+                      limit: int = 220) -> list[dict]:
+    """
+    특정 구간의 채팅만 잘라냅니다. (LLM 컨텍스트 절약)
+    너무 많으면 균등 샘플링해서 흐름은 유지하되 토큰만 줄입니다.
+    """
+    window = [c for c in chat_log if start_sec <= c["sec"] <= end_sec]
+    if len(window) <= limit:
+        return window
+    step = len(window) / limit
+    return [window[int(i * step)] for i in range(limit)]

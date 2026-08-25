@@ -1,0 +1,16 @@
+# 줄바꿈은 저장소에 LF로 통일하고, 체크아웃 시 OS에 맞게 변환합니다.
+* text=auto
+
+*.py    text eol=lf
+*.js    text eol=lf
+*.css   text eol=lf
+*.html  text eol=lf
+*.json  text eol=lf
+*.md    text eol=lf
+*.txt   text eol=lf
+
+*.bat   text eol=crlf
+
+*.png   binary
+*.wav   binary
+*.mp3   binary

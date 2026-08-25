@@ -1,0 +1,443 @@
+"""
+llm_prompt.py - [3단계 뇌] STT + 채팅을 LLM에 던져 유튜브 챕터 소제목 생성
+
+기존 프롬프트의 전략을 그대로 계승하되 아래를 보강했습니다.
+  · 응답 시간(time)이 해당 구간을 벗어나면 피크 시각으로 교정 (환각 방어)
+  · 429/5xx 재시도 + 지수 백오프
+  · OpenAI 호환 엔드포인트라면 provider만 바꿔 재사용 가능
+"""
+from __future__ import annotations
+
+import re
+import threading
+import time
+from collections import deque
+from typing import Any
+
+import requests
+
+import config
+from modules.utils import (
+    extract_json_object,
+    hms_to_sec,
+    normalize_title,
+    normalize_type,
+    sec_to_hms,
+)
+
+SYSTEM_PROMPT = """너는 치지직 방송을 오래 봐온 하이라이트 영상 편집자야.
+STT(음성 텍스트)와 시청자 채팅을 보고 유튜브 챕터 1개를 만들어.
+
+[가장 중요 — 실제 데이터가 어떻게 생겼는지]
+너에게 오는 자료는 친절하지 않아. 이걸 전제로 읽어.
+· 시청자는 상황을 설명해주지 않아. "뚜띠 난입ㅋㅋ" 같은 말은 안 써.
+  실제로는 "오 왔네", "누구임?", "ㅎㅇ", "ㅋㅋㅋ", "어?" 가 전부야.
+· 시청자는 정식 이름 대신 줄임말·별명을 써. 오타도 많아.
+· 스트리머도 "지금부터 공포게임 하겠습니다" 같은 말 안 해. 그냥 하던 대로 해.
+· STT는 발음을 자주 틀려. 고유명사는 특히 엉망이야.
+· 그래서 **한 줄 한 줄이 아니라 '반응의 흐름'으로 상황을 추론해야 해.**
+  - 짧은 인사·의문이 갑자기 몰림 → 누가 등장했다
+  - ㅋ가 폭발 → 웃긴 일이 터졌다
+  - 화자(SPEAKER)가 갑자기 2명 이상 → 합방이거나 손님이 왔다
+  - 말투·소재가 확 바뀜 → 주제 전환
+
+[해야 할 일]
+1. 이 구간에서 실제로 무슨 일이 있었는지 한 문장으로 파악해.
+2. 그 사건이 '처음 시작된' 타임스탬프를 STT 로그에서 골라. 로그에 실제로 있는 시각만 써.
+3. 소제목은 영상 보는 사람이 누르고 싶게 써. 12~25자.
+   · 자료에 없는 사실을 지어내지 마. 이름이 확실하지 않으면 이름을 쓰지 마.
+   · "게스트 등장" 처럼 밋밋해도, 틀린 이름을 넣는 것보단 나아.
+4. type 분류:
+   join(다른 사람 등장/합방) / topic_change(주제·게임 전환) /
+   highlight(사건·텐션 폭발) / funny(웃음) / donation(후원·이벤트)
+5. confidence 는 정직하게 매겨. 근거가 반응뿐이면 0.4~0.6, 대화 내용까지 명확하면 0.8 이상.
+6. 별 일 없이 잡담만 흐르면 title 을 빈 문자열("")로 줘. 억지로 만들지 마.
+
+[출력 형식]
+JSON 하나만. 코드펜스도 설명도 붙이지 마.
+{"time": "01:24:15", "title": "새벽에 갑자기 찾아온 손님", "type": "join", "confidence": 0.6}
+"""
+
+
+class LLMError(RuntimeError):
+    pass
+
+
+class RateLimiter:
+    """
+    분당 요청 수(RPM)를 넘지 않도록 호출을 잡아두는 슬라이딩 윈도우 리미터.
+
+    NVIDIA 무료 티어에서 429가 터지면 그 구간 소제목이 통째로 날아가므로,
+    맞고 나서 재시도하기보다 아예 맞지 않는 편이 결과 품질에 유리합니다.
+    여러 스레드가 공유하므로 Lock으로 보호합니다.
+    """
+
+    def __init__(self, rpm: int) -> None:
+        self.rpm = max(1, int(rpm))
+        self._hits: deque[float] = deque()
+        self._lock = threading.Lock()
+
+    def try_acquire(self) -> bool:
+        """지금 당장 쓸 수 있으면 소모하고 True, 아니면 False."""
+        with self._lock:
+            now = time.monotonic()
+            while self._hits and now - self._hits[0] >= 60.0:
+                self._hits.popleft()
+            if len(self._hits) < self.rpm:
+                self._hits.append(now)
+                return True
+            return False
+
+    def wait_time(self) -> float:
+        """다음 슬롯이 열릴 때까지 남은 초."""
+        with self._lock:
+            if not self._hits or len(self._hits) < self.rpm:
+                return 0.0
+            return max(0.0, 60.0 - (time.monotonic() - self._hits[0])) + 0.05
+
+    def acquire(self) -> None:
+        while not self.try_acquire():
+            time.sleep(max(0.05, min(self.wait_time(), 60.0)))
+
+
+class KeyPool:
+    """
+    여러 개의 API 키를 번갈아 사용합니다.
+
+    · 키가 2개면 분당 처리량이 그대로 2배가 됩니다. (키마다 별도 리미터)
+    · 401/403이 난 키는 죽은 것으로 표시하고 더 쓰지 않습니다.
+    · 429가 난 키는 잠시 쉬게 하고 다른 키로 넘어갑니다.
+    """
+
+    def __init__(self, keys: list[str], rpm: int | None = None) -> None:
+        unique: list[str] = []
+        for key in keys:
+            key = (key or "").strip()
+            if key and key not in unique:
+                unique.append(key)
+        if not unique:
+            raise LLMError("API 키가 비어 있습니다.")
+
+        rpm = rpm or config.LLM_RPM
+        self.keys = unique
+        self._limiters = {key: RateLimiter(rpm) for key in unique}
+        self._cooldown: dict[str, float] = {key: 0.0 for key in unique}
+        self._dead: set[str] = set()
+        self._cursor = 0
+        self._lock = threading.Lock()
+
+    # ------------------------------------------------------------ 상태
+    @property
+    def alive(self) -> list[str]:
+        return [k for k in self.keys if k not in self._dead]
+
+    def mark_dead(self, key: str) -> None:
+        with self._lock:
+            self._dead.add(key)
+        print(f"[llm] 키 {key[:10]}... 비활성화 (인증 거부). 남은 키 {len(self.alive)}개")
+
+    def cool_down(self, key: str, seconds: float) -> None:
+        with self._lock:
+            self._cooldown[key] = time.monotonic() + max(1.0, seconds)
+
+    # ------------------------------------------------------------ 획득
+    def acquire(self) -> str:
+        """쓸 수 있는 키 하나를 잡아서 돌려줍니다. 없으면 열릴 때까지 기다립니다."""
+        while True:
+            alive = self.alive
+            if not alive:
+                raise LLMError("사용 가능한 API 키가 없습니다. 모든 키가 인증에 실패했습니다.")
+
+            now = time.monotonic()
+            waits: list[float] = []
+
+            with self._lock:
+                offset = self._cursor % len(alive)
+                order = alive[offset:] + alive[:offset]
+                self._cursor += 1
+
+            for key in order:
+                if self._cooldown.get(key, 0.0) > now:
+                    waits.append(self._cooldown[key] - now)
+                    continue
+                if self._limiters[key].try_acquire():
+                    return key
+                waits.append(self._limiters[key].wait_time())
+
+            time.sleep(max(0.1, min(min(waits) if waits else 1.0, 30.0)))
+
+
+def _as_key_list(api_key) -> list[str]:
+    """문자열 / 리스트 / 줄바꿈 구분 문자열을 모두 키 목록으로 정규화합니다."""
+    if isinstance(api_key, (list, tuple, set)):
+        raw = list(api_key)
+    else:
+        raw = re.split(r"[\r\n,;]+", str(api_key or ""))
+    return [str(k).strip() for k in raw if k and str(k).strip()]
+
+
+# ==================================================================== 입력 포맷
+def format_data_for_llm(dialogue_log: list[dict], chat_log: list[dict],
+                        peak: dict | None = None, hints: dict | None = None) -> str:
+    """LLM이 읽기 좋게 STT와 채팅을 텍스트로 포장합니다."""
+    lines: list[str] = []
+
+    if hints:
+        lines.append("[기계가 미리 잡아낸 단서]")
+        speakers = hints.get("speakers") or {}
+        if speakers.get("count"):
+            lines.append(f"- 이 구간의 서로 다른 목소리 수: {speakers['count']}명"
+                         + ("  (2명 이상이면 합방/손님 가능성 높음)"
+                            if speakers["count"] >= 2 else ""))
+        if hints.get("arrival_count"):
+            lines.append(f"- '누구?/왔네/ㅎㅇ' 류의 등장 반응 채팅: {hints['arrival_count']}건")
+        for trigger in hints.get("verbal") or []:
+            lines.append(f"- [{trigger['time']}] {trigger['label']} 로 보이는 발언: "
+                         f"\"{trigger['quote']}\"")
+        lines.append("- 위 단서는 참고용이야. 실제 대사/채팅과 안 맞으면 무시해.")
+        lines.append("")
+
+    if peak:
+        lines.append(
+            f"[분석 구간] {sec_to_hms(peak.get('start_sec', 0))} ~ "
+            f"{sec_to_hms(peak.get('end_sec', 0))}  "
+            f"(채팅 폭발 지점: {sec_to_hms(peak.get('peak_sec', 0))}, "
+            f"평소 대비 {peak.get('spike_ratio', '?')}배)"
+        )
+        if peak.get("mentions"):
+            certainty = "사전 등록된 이름" if peak.get("named") else "추정 이름"
+            lines.append(f"[채팅에 나온 다른 스트리머({certainty})] {', '.join(peak['mentions'])}")
+        lines.append("")
+
+    lines.append("[STT 음성 기록]")
+    if dialogue_log:
+        for d in dialogue_log:
+            lines.append(f"[{d.get('time') or sec_to_hms(d.get('time_sec'))}] "
+                         f"{d.get('speaker', '?')}: {d.get('text', '')}")
+    else:
+        lines.append("(음성 없음)")
+
+    lines.append("")
+    lines.append("[시청자 채팅 기록]")
+    if chat_log:
+        for c in chat_log:
+            lines.append(f"[{c.get('time', '')}] {c.get('author', '익명')}: {c.get('content', '')}")
+    else:
+        lines.append("(채팅 없음)")
+
+    return "\n".join(lines)
+
+
+# ==================================================================== 호출
+def _post_with_retry(url: str, pool: "KeyPool", payload: dict) -> dict[str, Any]:
+    last_error: Exception | None = None
+    attempts = max(config.LLM_MAX_RETRY, len(pool.keys))
+
+    for attempt in range(attempts):
+        key = pool.acquire()                      # RPM 여유가 있는 키를 골라 옴
+        headers = {
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        try:
+            response = requests.post(url, headers=headers, json=payload,
+                                     timeout=config.LLM_TIMEOUT)
+        except requests.Timeout:
+            # NIM 콜드스타트는 40초를 넘기기도 합니다. 재시도하면 대개 붙습니다.
+            last_error = LLMError("응답 시간 초과 (모델 콜드스타트일 수 있습니다)")
+            continue
+        except requests.RequestException as exc:
+            last_error = exc
+            time.sleep(1.5 * (attempt + 1))
+            continue
+
+        if response.status_code == 200:
+            return response.json()
+
+        if response.status_code in (401, 403):
+            pool.mark_dead(key)                   # 이 키는 버리고 다른 키로 계속
+            last_error = LLMError(
+                "API 키가 거부되었습니다(401/403). 키가 만료됐거나 무료 크레딧이 "
+                "소진됐을 수 있습니다. build.nvidia.com에서 새 키를 발급받아 주세요."
+            )
+            if not pool.alive:
+                raise last_error
+            continue
+
+        if response.status_code == 429:
+            retry_after = response.headers.get("Retry-After")
+            try:
+                delay = float(retry_after) if retry_after else 0.0
+            except ValueError:
+                delay = 0.0
+            pool.cool_down(key, max(delay, 5.0))  # 이 키만 쉬게 하고 다른 키 사용
+            last_error = LLMError("HTTP 429 (요청이 너무 잦습니다)")
+            continue
+
+        if response.status_code >= 500:
+            last_error = LLMError(f"HTTP {response.status_code}")
+            time.sleep(2.0 * (attempt + 1))
+            continue
+
+        raise LLMError(f"LLM 요청 실패 (HTTP {response.status_code}): {response.text[:200]}")
+
+    raise LLMError(f"LLM 응답을 받지 못했습니다: {last_error}")
+
+
+def generate_timeline_chapter(api_key: str,
+                              dialogue_log: list[dict],
+                              chat_log: list[dict],
+                              peak: dict | None = None,
+                              provider: str = "nvidia",
+                              model: str | None = None,
+                              hints: dict | None = None) -> dict | None:
+    """
+    한 구간에 대한 타임라인 항목 1개를 생성합니다.
+    실패 시 None (전체 파이프라인은 계속 진행).
+    """
+    pool = api_key if isinstance(api_key, KeyPool) else KeyPool(_as_key_list(api_key))
+    provider_cfg = config.provider_config(provider)
+    payload = {
+        "model": model or provider_cfg["model"],
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": format_data_for_llm(dialogue_log, chat_log, peak, hints)},
+        ],
+        "temperature": config.LLM_TEMPERATURE,
+        "max_tokens": config.LLM_MAX_TOKENS,
+        "stream": False,
+    }
+    data = _post_with_retry(provider_cfg["url"], pool, payload)
+    text, finish = _read_choice(data)
+    parsed = extract_json_object(text or "")
+
+    if parsed is None:
+        # 추론형 모델이 생각만 하다 끝났거나 형식을 어긴 경우.
+        # 딱 한 번, 결과만 다시 달라고 짧게 재요청합니다.
+        print(f"[llm] JSON 파싱 실패(finish={finish}) → 형식 재요청: {(text or '')[:120]}")
+        repair = dict(payload)
+        repair["messages"] = payload["messages"] + [
+            {"role": "assistant", "content": (text or "")[-1500:]},
+            {"role": "user", "content":
+                "위 분석의 결론만 JSON 한 줄로 다시 줘. 생각 과정도, 코드펜스도, 설명도 붙이지 마.\n"
+                '{"time":"HH:MM:SS","title":"...","type":"join|topic_change|highlight|funny|donation","confidence":0.0}'},
+        ]
+        repair["temperature"] = 0.2
+        try:
+            text2, _ = _read_choice(_post_with_retry(provider_cfg["url"], pool, repair))
+            parsed = extract_json_object(text2 or "")
+        except LLMError as exc:
+            print(f"[llm] 재요청 실패: {exc}")
+
+    if parsed is None:
+        return None
+
+    return sanitize_chapter(parsed, peak, hints)
+
+
+def _read_choice(data: dict) -> tuple[str, str]:
+    """응답에서 (본문, finish_reason)을 안전하게 꺼냅니다."""
+    try:
+        choice = data["choices"][0]
+    except (KeyError, IndexError, TypeError):
+        print(f"[llm] 예상치 못한 응답 구조: {str(data)[:200]}")
+        return "", "unknown"
+
+    message = choice.get("message") or {}
+    text = message.get("content") or ""
+    # 일부 모델은 생각을 별도 필드로 내보냅니다. 본문이 비면 그쪽을 씁니다.
+    if not text:
+        text = message.get("reasoning_content") or message.get("reasoning") or ""
+    return text, str(choice.get("finish_reason") or "")
+
+
+def sanitize_chapter(parsed: dict, peak: dict | None, hints: dict | None = None) -> dict | None:
+    """
+    LLM 출력값을 검증/교정합니다.
+      · 제목이 비면 버림
+      · 시간이 분석 구간을 벗어나면 피크 시각으로 교정 (환각 방어)
+    """
+    title = normalize_title(parsed.get("title", ""))
+    if not title or title in ("없음", "N/A", "-"):
+        return None
+
+    chapter_sec = hms_to_sec(parsed.get("time"))
+
+    if peak:
+        start = int(peak.get("start_sec", 0))
+        end = int(peak.get("end_sec", start + config.CHUNK_DURATION_SEC))
+        if not (start <= chapter_sec <= end):
+            # 환각 시간. 말버릇 트리거가 잡힌 지점이 있으면 거기가 진짜 시작점입니다.
+            verbal = (hints or {}).get("verbal") or []
+            in_range = [v for v in verbal if start <= v.get("time_sec", -1) <= end]
+            chapter_sec = (int(in_range[0]["time_sec"]) if in_range
+                           else int(peak.get("peak_sec", start)))
+
+    try:
+        confidence = float(parsed.get("confidence", 0.7))
+    except (TypeError, ValueError):
+        confidence = 0.7
+
+    return {
+        "time": sec_to_hms(chapter_sec),
+        "time_sec": chapter_sec,
+        "title": title,
+        "type": normalize_type(parsed.get("type")),
+        "confidence": round(max(0.0, min(1.0, confidence)), 2),
+        "chat_volume": int(peak.get("chat_volume", 0)) if peak else 0,
+    }
+
+
+def verify_api_key(api_key, provider: str = "nvidia",
+                   model: str | None = None) -> tuple[bool, str]:
+    """
+    설정창의 '연결 테스트' 버튼용. 키를 여러 개 넣었으면 각각 따로 검사합니다.
+    반환: (하나라도 성공했는가, 사람이 읽을 메시지)
+    """
+    keys = _as_key_list(api_key)
+    if not keys:
+        return False, "API 키를 입력해 주세요."
+
+    provider_cfg = config.provider_config(provider)
+    target_model = model or provider_cfg["model"]
+    results: list[str] = []
+    alive = 0
+
+    for index, key in enumerate(keys, 1):
+        label = f"키{index}" if len(keys) > 1 else "키"
+        try:
+            response = requests.post(
+                provider_cfg["url"],
+                headers={"Authorization": f"Bearer {key}",
+                         "Content-Type": "application/json"},
+                json={
+                    "model": target_model,
+                    "messages": [{"role": "user", "content": "ping"}],
+                    "max_tokens": 1,
+                },
+                timeout=config.LLM_TIMEOUT,
+            )
+        except requests.Timeout:
+            results.append(f"{label} 시간초과(콜드스타트일 수 있음)")
+            continue
+        except requests.RequestException as exc:
+            results.append(f"{label} 네트워크 오류: {exc}")
+            continue
+
+        if response.status_code == 200:
+            alive += 1
+            results.append(f"{label} 정상")
+        elif response.status_code in (401, 403):
+            results.append(f"{label} 거부됨(만료/크레딧 소진)")
+        elif response.status_code == 404:
+            results.append(f"{label} 모델 없음")
+        else:
+            results.append(f"{label} HTTP {response.status_code}")
+
+    head = f"{provider_cfg['label']} · {target_model}"
+    if alive and len(keys) > 1:
+        return True, f"{head} — 키 {alive}/{len(keys)}개 사용 가능 (" + ", ".join(results) + ")"
+    if alive:
+        return True, f"{head} 연결 성공"
+    return False, f"{head} 실패 — " + ", ".join(results)

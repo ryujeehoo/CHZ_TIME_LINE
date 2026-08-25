@@ -1,0 +1,239 @@
+"""
+config.py - 치지직 타임라인 엔진 전역 설정
+
+모든 값은 환경변수로 덮어쓸 수 있습니다. (.env 파일 지원)
+예) CHZZK_MOCK=1  python main.py   -> GPU 없이 UI 테스트용 가짜 파이프라인 실행
+"""
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+# ---------------------------------------------------------------- .env 로딩
+def _load_dotenv() -> None:
+    """python-dotenv가 없어도 동작하도록 자체 구현한 최소 .env 파서."""
+    env_path = BASE_DIR / ".env"
+    if not env_path.exists():
+        return
+    for raw in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key, value = key.strip(), value.strip().strip('"').strip("'")
+        os.environ.setdefault(key, value)
+
+
+def _env_str(key: str, default: str) -> str:
+    return os.environ.get(key, default)
+
+
+def _env_int(key: str, default: int) -> int:
+    try:
+        return int(os.environ.get(key, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_float(key: str, default: float) -> float:
+    try:
+        return float(os.environ.get(key, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_bool(key: str, default: bool = False) -> bool:
+    raw = os.environ.get(key)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "y", "on")
+
+
+# ---------------------------------------------------------------- 경로
+# PyInstaller로 묶였을 때(sys.frozen)는 exe가 놓인 폴더를 기준으로 잡아야
+# 임시 오디오/로그가 사용자가 찾을 수 있는 위치에 생성됩니다.
+if getattr(sys, "frozen", False):
+    BASE_DIR = Path(sys.executable).resolve().parent
+else:
+    BASE_DIR = Path(__file__).resolve().parent
+
+_load_dotenv()
+
+TEMP_DIR = Path(_env_str("CHZZK_TEMP_DIR", str(BASE_DIR / "temp_audio")))
+CHUNK_DIR = TEMP_DIR / "chunks"
+CACHE_DIR = Path(_env_str("CHZZK_CACHE_DIR", str(BASE_DIR / "cache")))
+LOG_DIR = BASE_DIR / "logs"
+
+for _d in (TEMP_DIR, CHUNK_DIR, CACHE_DIR, LOG_DIR):
+    _d.mkdir(parents=True, exist_ok=True)
+
+# ---------------------------------------------------------------- 서버
+APP_VERSION = "2.0.0"
+HOST = _env_str("CHZZK_HOST", "127.0.0.1")
+PORT = _env_int("CHZZK_PORT", 8000)
+
+# 개발/데모용 가짜 파이프라인. GPU·ffmpeg·API 키 없이 확장 프로그램 UI를 전부 테스트할 수 있습니다.
+MOCK_MODE = _env_bool("CHZZK_MOCK", False)
+
+# ---------------------------------------------------------------- 치지직 API
+CHZZK_API_BASE = "https://api.chzzk.naver.com"
+CHZZK_WEB_BASE = "https://chzzk.naver.com"
+USER_AGENT = _env_str(
+    "CHZZK_USER_AGENT",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+)
+# 성인/구독자 전용 VOD 접근 시 필요한 로그인 쿠키 (선택)
+CHZZK_NID_AUT = _env_str("CHZZK_NID_AUT", "")
+CHZZK_NID_SES = _env_str("CHZZK_NID_SES", "")
+
+CHAT_REQUEST_DELAY = _env_float("CHZZK_CHAT_DELAY", 0.12)   # 매너 타임(초)
+CHAT_MAX_PAGES = _env_int("CHZZK_CHAT_MAX_PAGES", 20000)
+CHAT_MAX_RETRY = _env_int("CHZZK_CHAT_MAX_RETRY", 3)
+
+# ---------------------------------------------------------------- 피크(Peak) 탐지 전략
+PEAK_SPIKE_RATIO = _env_float("CHZZK_PEAK_RATIO", 2.5)      # 이동평균 대비 배율
+PEAK_MIN_CHATS = _env_int("CHZZK_PEAK_MIN_CHATS", 20)       # 최소 채팅 수(잡음 제거)
+PEAK_LAUGH_THRESHOLD = _env_int("CHZZK_PEAK_LAUGH", 15)
+PEAK_MENTION_THRESHOLD = _env_int("CHZZK_PEAK_MENTION", 2)
+PEAK_MA_WINDOW = _env_int("CHZZK_PEAK_MA_WINDOW", 5)        # 이동평균 창(분)
+PEAK_MERGE_GAP_MIN = _env_int("CHZZK_PEAK_MERGE_GAP", 4)    # 이 간격 이내 피크는 하나로 병합
+MAX_PEAKS = _env_int("CHZZK_MAX_PEAKS", 25)                 # LLM/STT 비용 상한
+
+# ------------------------------------------------------------------
+# 합방 감지 사전
+#
+# 현실: 시청자는 정식 이름을 안 씁니다. "뚜띠"가 아니라 "뚜하", "뚜디" 처럼
+#       줄임말·애칭으로 부르고, 그마저도 "오 왔네" 한 줄이 전부일 때가 많습니다.
+#       그래서 이름 사전은 '별칭까지' 등록해야 실제로 걸립니다.
+#
+# streamers.txt 로 직접 관리할 수 있습니다. (한 줄에 하나)
+#     뚜띠: 뚜하, 뚜디
+#     탬탬: 탬탬버린, 탬탬
+#     우왁굳            <- 별칭이 없으면 이름만 써도 됩니다
+# ------------------------------------------------------------------
+DEFAULT_STREAMER_ALIASES: dict[str, list[str]] = {
+    "뚜띠": ["뚜띠", "뚜하", "뚜디"],
+    "탬탬": ["탬탬", "탬탬버린", "탬버린"],
+    "독케익": ["독케익", "독케", "케익"],
+    "우왁굳": ["우왁굳", "왁굳", "왁"],
+    "아이네": ["아이네", "이네"],
+    "징버거": ["징버거", "버거"],
+    "릴파": ["릴파"],
+    "주르르": ["주르르", "쥬르르", "르르"],
+    "고세구": ["고세구", "세구"],
+    "비챤": ["비챤", "챤"],
+    "풍월량": ["풍월량", "풍월", "월량"],
+    "괴물쥐": ["괴물쥐", "괴쥐"],
+    "한동숙": ["한동숙", "동숙"],
+    "침착맨": ["침착맨", "침착", "이슈"],
+    "룩삼": ["룩삼"],
+    "서새봄": ["서새봄", "새봄"],
+    "케인": ["케인", "케장"],
+    "따효니": ["따효니", "따효"],
+    "김뿡": ["김뿡", "뿡"],
+    "연리": ["연리"],
+    "모라라": ["모라라", "모라"],
+    "카린": ["카린"],
+    "아리사": ["아리사"],
+    "에리스": ["에리스"],
+    "샤메이": ["샤메이"],
+    "만디": ["만디"],
+    "지누": ["지누"],
+}
+
+
+def load_streamer_aliases() -> dict[str, list[str]]:
+    """
+    streamers.txt 가 있으면 그걸 쓰고, 없으면 기본 사전을 씁니다.
+    형식:  정식이름: 별칭1, 별칭2
+    반환:  {정식이름: [검색할 문자열들]}
+    """
+    path = BASE_DIR / "streamers.txt"
+    if not path.exists():
+        return DEFAULT_STREAMER_ALIASES
+
+    table: dict[str, list[str]] = {}
+    for raw in path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if ":" in line:
+            name, _, rest = line.partition(":")
+            aliases = [a.strip() for a in rest.split(",") if a.strip()]
+        else:
+            name, aliases = line, []
+        name = name.strip()
+        if not name:
+            continue
+        # 이름 자체도 검색어에 포함하고, 2글자 미만은 오탐이 심해 제외합니다.
+        table[name] = sorted({a for a in [name, *aliases] if len(a) >= 2})
+    return table or DEFAULT_STREAMER_ALIASES
+
+
+LAUGH_PATTERN = r"ㅋ|ㅎ|ㄷㄷ|ㄹㅈㄷ|레전드|미쳤|오지|대박|와[ㅏ아]*|헐|실화|소름|개웃|찢었"
+
+# 누군가 방송에 등장했을 때 시청자가 치는 '짧고 정보 없는' 반응들.
+# 실제 채팅은 "뚜띠 난입ㅋㅋ" 이 아니라 "오 왔네", "누구임?", "ㅎㅇ" 가 전부입니다.
+# 한 줄만으로는 의미가 없고, 이런 말이 '동시에 몰릴 때' 합방 신호가 됩니다.
+ARRIVAL_PATTERN = (
+    r"누구|뉘신|왔[다네어]|오셨|온다|들어왔|입장|난입|ㅎㅇ|하이|안녕|"
+    r"목소리|소리\s*나|뒤에\s*누|옆에\s*누|또\s*누|어\?|엇|헉"
+)
+# 등장 반응이 이 비율 이상 몰리면 '누가 왔다'로 판단합니다. (분당 채팅 대비)
+ARRIVAL_RATIO_THRESHOLD = _env_float("CHZZK_ARRIVAL_RATIO", 0.18)
+ARRIVAL_MIN_COUNT = _env_int("CHZZK_ARRIVAL_MIN", 6)
+
+# ---------------------------------------------------------------- STT (WhisperX)
+WHISPER_MODEL = _env_str("CHZZK_WHISPER_MODEL", "large-v2")   # medium 으로 낮추면 2배 빠름
+WHISPER_LANGUAGE = _env_str("CHZZK_WHISPER_LANG", "ko")
+WHISPER_BATCH_SIZE = _env_int("CHZZK_WHISPER_BATCH", 4)       # VRAM 부족 시 자동으로 더 낮춥니다
+WHISPER_COMPUTE_TYPE = _env_str("CHZZK_COMPUTE_TYPE", "")     # 비우면 자동 선택
+ENABLE_DIARIZATION = _env_bool("CHZZK_DIARIZATION", True)     # 화자 분리 (HF 토큰 필요)
+HF_TOKEN = _env_str("HF_TOKEN", "") or _env_str("HUGGINGFACE_TOKEN", "")
+
+CHUNK_LEAD_SEC = _env_int("CHZZK_CHUNK_LEAD", 60)             # 피크 이전 여유
+CHUNK_DURATION_SEC = _env_int("CHZZK_CHUNK_DURATION", 240)    # 분석 길이(총 4분)
+
+# ---------------------------------------------------------------- LLM
+LLM_PROVIDERS = {
+    "nvidia": {
+        "url": "https://integrate.api.nvidia.com/v1/chat/completions",
+        "model": _env_str("CHZZK_NVIDIA_MODEL", "meta/llama-3.3-70b-instruct"),
+        "label": "NVIDIA NIM",
+    },
+    "openai": {
+        "url": "https://api.openai.com/v1/chat/completions",
+        "model": _env_str("CHZZK_OPENAI_MODEL", "gpt-4o-mini"),
+        "label": "OpenAI",
+    },
+    "deepseek": {
+        "url": "https://api.deepseek.com/v1/chat/completions",
+        "model": _env_str("CHZZK_DEEPSEEK_MODEL", "deepseek-chat"),
+        "label": "DeepSeek",
+    },
+}
+DEFAULT_PROVIDER = _env_str("CHZZK_LLM_PROVIDER", "nvidia")
+LLM_TEMPERATURE = _env_float("CHZZK_LLM_TEMP", 0.7)
+# 추론형 모델(nemotron 등)은 답 앞에 생각을 길게 늘어놓습니다.
+# 여기서 잘리면 정작 JSON을 못 뱉고 끝나므로 넉넉히 잡습니다.
+LLM_MAX_TOKENS = _env_int("CHZZK_LLM_MAX_TOKENS", 900)
+# NVIDIA NIM은 모델이 잠들어 있으면 첫 호출에 40초 이상 걸립니다(콜드스타트).
+# 너무 짧게 잡으면 멀쩡한 모델을 실패로 처리하게 됩니다.
+LLM_TIMEOUT = _env_int("CHZZK_LLM_TIMEOUT", 150)
+LLM_MAX_RETRY = _env_int("CHZZK_LLM_RETRY", 3)
+# NVIDIA 무료 티어 기본 한도는 계정 페이지 기준 **40 RPM** 입니다.
+# (build.nvidia.com 우측 상단 "Your API Rate Limit" 에서 본인 한도 확인 가능)
+# 재시도까지 감안해 한도보다 낮게 잡아야 429를 안 맞습니다.
+LLM_RPM = _env_int("CHZZK_LLM_RPM", 30)
+# 동시 호출 수. RPM이 낮으면 많이 띄워봐야 리미터에서 줄서기만 하므로 2가 적절합니다.
+LLM_CONCURRENCY = _env_int("CHZZK_LLM_CONCURRENCY", 2)
+
+# ---------------------------------------------------------------- 정리(Clean-up)
+DELETE_AUDIO_AFTER = _env_bool("CHZZK_DELETE_AUDIO", True)
+KEEP_TASK_HISTORY = _env_int("CHZZK_TASK_HISTORY", 20)
+
+
+def provider_config(name: str) -> dict:
+    return LLM_PROVIDERS.get((name or "").lower(), LLM_PROVIDERS[DEFAULT_PROVIDER])

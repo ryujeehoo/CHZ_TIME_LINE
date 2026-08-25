@@ -1,0 +1,268 @@
+"""
+pipeline.py - 4단계 분석 파이프라인 오케스트레이션
+
+  1단계 채팅 수집 + 피크 탐지    (chat_crawler)
+  2단계 오디오 다운로드          (yt-dlp)
+  3단계 피크 구간 STT + 화자 분리 (WhisperX)
+  4단계 LLM 소제목 생성          (NVIDIA / OpenAI / DeepSeek)
+
+채팅 분석을 다운로드보다 먼저 하는 이유:
+  피크가 0개로 나오면 수 GB짜리 오디오 다운로드가 통째로 헛수고가 되기 때문입니다.
+
+각 단계 사이에 취소(cancel) 체크포인트가 있습니다.
+"""
+from __future__ import annotations
+
+import random
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+
+import config
+from modules import chat_crawler, downloader, llm_prompt, stt_engine, trigger_learner
+from modules.chzzk_api import fetch_video_meta
+from modules.task_store import store
+from modules.utils import dedupe_timeline, parse_video_no, sec_to_hms
+
+
+class CancelledError(RuntimeError):
+    pass
+
+
+def run_pipeline(task_id: str, vod_url: str, api_key: str,
+                 provider: str = "nvidia", model: str | None = None,
+                 max_peaks: int | None = None, sensitivity: float = 1.0,
+                 chunk_lead: int | None = None, chunk_duration: int | None = None,
+                 whisper_model: str | None = None) -> None:
+    """백그라운드 스레드에서 실행되는 본체. 예외는 여기서 모두 흡수합니다."""
+    audio_path: str | None = None
+
+    def cancelled() -> bool:
+        return store.is_cancelled(task_id)
+
+    def guard() -> None:
+        if cancelled():
+            raise CancelledError()
+
+    def progress(step: int):
+        return lambda message, ratio: store.set_progress(task_id, message, ratio)
+
+    try:
+        video_no = parse_video_no(vod_url)
+        if not video_no:
+            raise ValueError("치지직 VOD 주소가 아닙니다. (예: https://chzzk.naver.com/video/123456)")
+
+        if config.MOCK_MODE:
+            _run_mock(task_id, video_no)
+            return
+
+        # ---------------------------------------------------- 사전 점검
+        meta = fetch_video_meta(video_no)
+        if meta["available"]:
+            store.log(task_id, f"VOD: {meta['title']} · {sec_to_hms(meta['duration_sec'])}")
+
+        # ---------------------------------------------------- 1단계: 채팅
+        # 채팅 분석이 실패하면 수 GB 다운로드가 통째로 낭비되므로 이걸 먼저 합니다.
+        store.set_step(task_id, 1, "채팅 수집을 시작합니다...")
+        guard()
+        chat_log = chat_crawler.fetch_chzzk_chat(
+            video_no, meta["duration_sec"], progress(1), cancelled
+        )
+        guard()
+        if not chat_log:
+            raise RuntimeError(
+                "채팅을 한 건도 수집하지 못했습니다. "
+                "VOD가 비공개이거나 채팅 다시보기가 없는 영상일 수 있습니다."
+            )
+
+        # 사전에 없는 이름도 잡아내기 위해 채팅에서 직접 이름을 학습합니다.
+        # (방송 주인장 본인 이름은 제외해야 매 분 걸려서 노이즈가 됩니다)
+        discovered = trigger_learner.discover_names(
+            chat_log, exclude={meta.get("channel", ""), meta.get("title", "")[:6]}
+        )
+        promoted = trigger_learner.save_learned(discovered)
+        extra_aliases = trigger_learner.active_aliases([d["name"] for d in discovered])
+        if discovered:
+            store.log(task_id, "채팅에서 이름 후보 학습: "
+                               + ", ".join(d["name"] for d in discovered[:6]))
+        if promoted:
+            store.log(task_id, f"반복 등장으로 사전에 등록된 이름 {len(promoted)}개")
+
+        peaks = chat_crawler.analyze_chat_peaks(
+            chat_log, max_peaks, sensitivity, chunk_lead, chunk_duration, extra_aliases
+        )
+        if not peaks:
+            store.finish(task_id, _empty_result(video_no, meta, len(chat_log)))
+            return
+        store.log(task_id, f"하이라이트 후보 {len(peaks)}개 선별 완료")
+
+        # ---------------------------------------------------- 2단계: 오디오
+        store.set_step(task_id, 2, "오디오 다운로드를 시작합니다...")
+        guard()
+        audio_path = downloader.download_audio(vod_url, video_no, progress(2), cancelled)
+        guard()
+
+        # ---------------------------------------------------- 3단계: STT
+        store.set_step(task_id, 3, f"AI 음성 분석 준비 중... (총 {len(peaks)}개 구간)")
+        stt_results = stt_engine.run_stt_on_peaks(
+            audio_path, peaks, progress(3), cancelled, whisper_model
+        )
+        guard()
+
+        # ---------------------------------------------------- 4단계: LLM
+        store.set_step(task_id, 4, "타임라인 소제목 생성 중...")
+        timeline = _generate_titles(task_id, stt_results, chat_log, api_key,
+                                    provider, model, cancelled)
+        guard()
+
+        timeline = dedupe_timeline(timeline)
+        store.finish(task_id, {
+            "vod_id": video_no,
+            "vod_title": meta["title"],
+            "channel": meta["channel"],
+            "total_duration": sec_to_hms(meta["duration_sec"]),
+            "total_duration_sec": meta["duration_sec"],
+            "chat_count": len(chat_log),
+            "peak_count": len(peaks),
+            "timeline": timeline,
+        })
+
+    except CancelledError:
+        store.fail(task_id, "사용자가 작업을 취소했습니다.")
+    except Exception as exc:
+        traceback.print_exc()
+        store.fail(task_id, f"{type(exc).__name__}: {exc}")
+    finally:
+        if audio_path:
+            downloader.cleanup_audio(audio_path)
+
+
+# ==================================================================== 4단계 상세
+def _generate_titles(task_id, stt_results, chat_log, api_key, provider, model, cancelled):
+    """
+    구간별 LLM 호출. 네트워크 대기가 대부분이라 스레드로 병렬 처리합니다.
+    (동시 호출 수는 config.LLM_CONCURRENCY 로 제한 — 무료 티어 rate limit 방어)
+    """
+    items = list(stt_results.values())
+    total = len(items)
+    if total == 0:
+        return []
+
+    timeline: list[dict] = []
+    done = 0
+
+    # 키를 여러 개 넣었으면 하나의 풀로 묶어 모든 스레드가 공유합니다.
+    pool = llm_prompt.KeyPool(llm_prompt._as_key_list(api_key))
+
+    def work(entry: dict):
+        peak = entry["peak"]
+        dialogue = entry["dialogue"]
+        sliced = chat_crawler.slice_chat_around(
+            chat_log, peak["start_sec"], peak["end_sec"]
+        )
+        # 기계가 미리 잡을 수 있는 단서는 미리 잡아서 LLM에게 넘깁니다.
+        hints = {
+            "speakers": trigger_learner.summarize_speakers(dialogue),
+            "verbal": trigger_learner.find_verbal_triggers(dialogue),
+            "arrival_count": peak.get("arrival_count", 0),
+        }
+        return llm_prompt.generate_timeline_chapter(
+            pool, dialogue, sliced, peak, provider, model, hints
+        )
+
+    with ThreadPoolExecutor(max_workers=max(1, config.LLM_CONCURRENCY)) as pool:
+        # 전부 제출해 병렬로 돌리고, 수집은 시간순으로 하여 진행률이 자연스럽게 올라가게 합니다.
+        futures = {pool.submit(work, entry): entry for entry in items}
+
+        for future, entry in futures.items():
+            if cancelled():
+                break
+            try:
+                chapter = future.result()
+                if chapter:
+                    timeline.append(chapter)
+            except llm_prompt.LLMError as exc:
+                store.log(task_id, f"LLM 오류: {exc}")
+                if "API 키" in str(exc):
+                    raise
+            except Exception as exc:
+                store.log(task_id, f"구간 처리 실패(건너뜀): {exc}")
+            finally:
+                done += 1
+                peak_time = sec_to_hms(entry["peak"]["peak_sec"])
+                store.set_progress(
+                    task_id,
+                    f"소제목 생성 중... {peak_time} ({done}/{total})",
+                    done / total,
+                )
+
+    timeline.sort(key=lambda x: x.get("time_sec", 0))
+    return timeline
+
+
+def _empty_result(video_no: str, meta: dict, chat_count: int) -> dict:
+    return {
+        "vod_id": video_no,
+        "vod_title": meta["title"],
+        "channel": meta["channel"],
+        "total_duration": sec_to_hms(meta["duration_sec"]),
+        "total_duration_sec": meta["duration_sec"],
+        "chat_count": chat_count,
+        "peak_count": 0,
+        "timeline": [],
+    }
+
+
+# ==================================================================== MOCK 모드
+_MOCK_TITLES = [
+    ("새벽 2시에 난입한 불청객", "join"),
+    ("갑자기 분위기 공포게임", "topic_change"),
+    ("여기서 현타 제대로 옴", "highlight"),
+    ("시청자 참여로 판 뒤집힌 순간", "funny"),
+    ("역대급 후원 릴레이 터짐", "donation"),
+    ("게임 접고 즉흥 노래방", "topic_change"),
+    ("본인 흑역사 자폭 썰", "funny"),
+    ("보스 막타 직전 렉 걸림", "highlight"),
+]
+
+
+def _run_mock(task_id: str, video_no: str) -> None:
+    """
+    GPU·ffmpeg·API 키 없이 확장 프로그램 UI 전체를 테스트하기 위한 가짜 파이프라인.
+    CHZZK_MOCK=1 환경변수로 켭니다.
+    """
+    from modules.task_store import STEP_LABELS
+
+    store.log(task_id, "MOCK 모드로 실행 중입니다 (실제 분석 없음)")
+    for step in (1, 2, 3, 4):
+        store.set_step(task_id, step, f"[MOCK] {STEP_LABELS[step]} 시작")
+        for i in range(1, 11):
+            if store.is_cancelled(task_id):
+                store.fail(task_id, "사용자가 작업을 취소했습니다.")
+                return
+            store.set_progress(task_id, f"[MOCK] {STEP_LABELS[step]}... {i * 10}%", i / 10)
+            time.sleep(0.25)
+
+    sec = random.randint(600, 1800)
+    timeline = []
+    for title, kind in _MOCK_TITLES:
+        sec += random.randint(900, 2400)   # 항상 시간순으로 증가
+        timeline.append({
+            "time": sec_to_hms(sec),
+            "time_sec": sec,
+            "title": title,
+            "type": kind,
+            "confidence": round(random.uniform(0.6, 0.95), 2),
+            "chat_volume": random.randint(40, 900),
+        })
+
+    store.finish(task_id, {
+        "vod_id": video_no,
+        "vod_title": "[MOCK] 테스트 방송 다시보기",
+        "channel": "테스트 채널",
+        "total_duration": sec_to_hms(timeline[-1]["time_sec"] + 1800),
+        "total_duration_sec": timeline[-1]["time_sec"] + 1800,
+        "chat_count": 128_400,
+        "peak_count": len(timeline),
+        "timeline": timeline,
+    })
