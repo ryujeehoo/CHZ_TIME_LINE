@@ -231,8 +231,12 @@ TYPE_META = {
 }
 
 
-def normalize_type(value: str | None) -> str:
-    key = (value or "").strip().lower().replace("-", "_").replace(" ", "_")
+def normalize_type(value) -> str:
+    # LLM은 type 에 숫자·리스트·None 을 넣기도 합니다. 실측으로 확인했습니다.
+    # 여기서 죽으면 그 구간의 타임라인 항목이 통째로 날아갑니다.
+    if not isinstance(value, str):
+        value = "" if value is None else str(value)
+    key = value.strip().lower().replace("-", "_").replace(" ", "_")
     if key in TYPE_META:
         return "join" if key == "member_join" else key
     return "highlight"

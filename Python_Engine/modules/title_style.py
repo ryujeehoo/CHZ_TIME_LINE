@@ -154,11 +154,13 @@ def polish(title: str) -> str:
     return text
 
 
-def style_flags(title: str) -> list[str]:
+def style_flags(title) -> list[str]:
     """정답 말투에서 벗어난 지점을 사람이 읽을 문구로 돌려줍니다. (없으면 빈 목록)"""
     flags: list[str] = []
     if not title:
         return ["빈 제목"]
+    if not isinstance(title, str):
+        title = str(title)
 
     found = sorted({m.group(0) for m in _EXPLAINER_RE.finditer(title)})
     if found:
@@ -176,10 +178,12 @@ def looks_human(title: str) -> bool:
     return not style_flags(title)
 
 
-def style_score(title: str) -> float:
+def style_score(title) -> float:
     """0.0~1.0. 설명체가 가장 큰 감점 요인입니다."""
     if not title:
         return 0.0
+    if not isinstance(title, str):
+        title = str(title)
     score = 1.0
     for flag in style_flags(title):
         score -= 0.45 if flag.startswith("설명체") else 0.15
@@ -193,7 +197,13 @@ def expected_peak_count(duration_sec: float, cap: int | None = None) -> int:
     영상 길이에 맞는 '사람이라면 몇 개나 찍었을까' 추정치.
     정답 데이터 밀도(시간당 7.5개) 기준입니다. 방송 성격에 따라 편차가 큽니다.
     """
-    hours = max(0.0, float(duration_sec or 0)) / 3600.0
-    estimate = int(round(hours * PEAKS_PER_HOUR))
-    estimate = max(1, estimate)
+    try:
+        seconds = float(duration_sec or 0)
+    except (TypeError, ValueError):
+        seconds = 0.0
+    # NaN·무한대 방어. 영상 길이는 외부(치지직 API)에서 오는 값입니다.
+    if seconds != seconds or seconds in (float("inf"), float("-inf")):
+        seconds = 0.0
+    hours = max(0.0, min(seconds, 24 * 3600 * 7)) / 3600.0
+    estimate = max(1, int(round(hours * PEAKS_PER_HOUR)))
     return min(estimate, cap) if cap else estimate

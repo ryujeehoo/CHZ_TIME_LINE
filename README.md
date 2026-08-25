@@ -149,7 +149,7 @@ Python_Engine/
                     trigger_learner · title_style · timeline_group
                     task_store · pipeline · utils · chzzk_api
   tools/            find_models.py · check_chzzk.py
-                    score_timeline.py · check_rpm.py
+                    score_timeline.py · check_rpm.py · torture_test.py
   tests/            의존성 없이 도는 단위 테스트 (46개)
     fixtures/       사람이 쓴 정답 타임라인 3편 (말투 학습·검증용)
 docs/               설계 문서

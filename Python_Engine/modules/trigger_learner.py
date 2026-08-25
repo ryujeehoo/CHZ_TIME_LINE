@@ -166,6 +166,10 @@ def discover_names(chat_log: list[dict],
 
     min_burst: (분당 최대 등장수) / (평균 등장수). 값이 클수록 한 순간에 몰렸다는 뜻.
     """
+    # 형태가 깨진 항목은 건너뜁니다. (캐시 JSON 등 외부 목록도 들어올 수 있음)
+    chat_log = [c for c in (chat_log or [])
+                if isinstance(c, dict) and isinstance(c.get("minute"), int)
+                and c["minute"] >= 0 and isinstance(c.get("content"), str)]
     if not chat_log:
         return []
 

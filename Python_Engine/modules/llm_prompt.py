@@ -427,6 +427,14 @@ def _read_choice(data: dict) -> tuple[str, str]:
     return text, str(choice.get("finish_reason") or "")
 
 
+def _as_int(value, default: int = 0) -> int:
+    """외부/LLM에서 온 값을 안전하게 정수로. 못 바꾸면 default."""
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default
+
+
 def evidence_confidence(peak: dict | None, dialogue: list[dict] | None,
                         hints: dict | None) -> float:
     """
@@ -436,8 +444,8 @@ def evidence_confidence(peak: dict | None, dialogue: list[dict] | None,
     없는 상황인데도 4건 전부 0.8 을 줬습니다. 자기 확신도를 정직하게
     못 매기므로, 실제로 무엇을 근거로 삼았는지를 세어서 대신 씁니다.
     """
-    hints = hints or {}
-    peak = peak or {}
+    hints = hints if isinstance(hints, dict) else {}
+    peak = peak if isinstance(peak, dict) else {}
     score = 0.20                                    # 근거가 아무것도 없을 때의 바닥
 
     has_voice = bool(dialogue)
@@ -445,15 +453,19 @@ def evidence_confidence(peak: dict | None, dialogue: list[dict] | None,
         score += 0.25                               # 무슨 말을 했는지 안다
         if len(dialogue) >= 10:
             score += 0.05
-    if (hints.get("speakers") or {}).get("count", 0) >= 2:
+    speakers = hints.get("speakers")
+    speakers = speakers if isinstance(speakers, dict) else {}
+    if _as_int(speakers.get("count")) >= 2:
         score += 0.10                               # 목소리가 둘 이상 = 손님
     if peak.get("debut"):
         score += 0.20                               # 매니저 첫 등장. 실측 적중률 높음
     elif peak.get("named"):
         score += 0.15                               # 사전에 있는 이름이 채팅에 나옴
-    elif peak.get("arrival_count", 0) >= config.ARRIVAL_MIN_COUNT:
+    elif _as_int(peak.get("arrival_count")) >= config.ARRIVAL_MIN_COUNT:
         score += 0.05                               # 등장 반응만 있음 (약한 근거)
-    if any(c.get("kind") == "복붙밈" for c in hints.get("title_candidates") or []):
+    candidates = hints.get("title_candidates")
+    candidates = candidates if isinstance(candidates, list) else []
+    if any(isinstance(c, dict) and c.get("kind") == "복붙밈" for c in candidates):
         score += 0.15                               # 시청자가 이름 붙여준 장면
     if hints.get("verbal"):
         score += 0.10                               # 말버릇 트리거가 시각까지 짚어줌
@@ -500,14 +512,14 @@ def sanitize_chapter(parsed: dict, peak: dict | None, hints: dict | None = None,
     chapter_sec = hms_to_sec(parsed.get("time"))
 
     if peak:
-        start = int(peak.get("start_sec", 0))
-        end = int(peak.get("end_sec", start + config.CHUNK_DURATION_SEC))
+        start = _as_int(peak.get("start_sec"))
+        end = _as_int(peak.get("end_sec"), start + config.CHUNK_DURATION_SEC)
         if not (start <= chapter_sec <= end):
             # 환각 시간. 말버릇 트리거가 잡힌 지점이 있으면 거기가 진짜 시작점입니다.
             verbal = (hints or {}).get("verbal") or []
             in_range = [v for v in verbal if start <= v.get("time_sec", -1) <= end]
-            chapter_sec = (int(in_range[0]["time_sec"]) if in_range
-                           else int(peak.get("peak_sec", start)))
+            chapter_sec = (_as_int(in_range[0].get("time_sec")) if in_range
+                           else _as_int(peak.get("peak_sec"), start))
 
     # LLM이 스스로 매긴 값은 못 믿습니다(실측: STT가 없어도 전부 0.8).
     # 근거로 계산한 값을 쓰되, LLM이 더 낮게 봤다면 그 겸손은 존중합니다.
@@ -523,7 +535,7 @@ def sanitize_chapter(parsed: dict, peak: dict | None, hints: dict | None = None,
         "title": title,
         "type": normalize_type(parsed.get("type")),
         "confidence": round(max(0.0, min(1.0, confidence)), 2),
-        "chat_volume": int(peak.get("chat_volume", 0)) if peak else 0,
+        "chat_volume": _as_int(peak.get("chat_volume")) if peak else 0,
         "source": _title_source(title, hints),
         "style_flags": flags,
     }

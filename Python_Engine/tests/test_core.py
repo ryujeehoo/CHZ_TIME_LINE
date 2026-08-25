@@ -896,6 +896,171 @@ def test_discover_names_promotes_managers():
     assert top["source"] == "매니저", f"매니저가 최우선이어야 함: {top}"
 
 
+
+# ==================================================================== 악의적 입력 방어
+def test_normalize_type_survives_non_string():
+    """
+    회귀: LLM이 type 에 숫자를 넣으면 그 구간 항목이 통째로 날아갔다.
+    ({"type": 999} -> AttributeError: 'int' object has no attribute 'strip')
+    """
+    assert normalize_type(999) == "highlight"
+    assert normalize_type(None) == "highlight"
+    assert normalize_type([1, 2]) == "highlight"
+    assert normalize_type({"a": 1}) == "highlight"
+    assert normalize_type("join") == "join"          # 정상 동작은 유지
+
+
+def test_llm_garbage_response_never_crashes():
+    """LLM 응답은 신뢰할 수 없는 입력이다. 파싱되는 JSON이면 뭐든 들어올 수 있다."""
+    peak = {"start_sec": 4920, "end_sec": 5160, "peak_sec": 4980, "chat_volume": 300}
+    garbage = [
+        {"time": "01:23:00", "title": 123, "type": "join"},
+        {"time": "01:23:00", "title": ["리스트"], "confidence": 0.5},
+        {"time": "01:23:00", "title": "x", "type": 999, "confidence": [1]},
+        {"time": None, "title": "널 시간", "confidence": None},
+        {"time": 123456, "title": "숫자 시간"},
+        {"time": "01:23:00", "title": "x", "confidence": "높음"},
+        {"time": "01:23:00", "title": "x", "confidence": -5},
+        {"title": "시간 필드가 아예 없음"},
+    ]
+    for parsed in garbage:
+        out = sanitize_chapter(parsed, peak, None, None)
+        if out is not None:
+            assert isinstance(out["title"], str)
+            assert isinstance(out["type"], str)
+            assert 0.0 <= out["confidence"] <= 1.0
+            assert peak["start_sec"] <= out["time_sec"] <= peak["end_sec"]
+
+
+def test_section_title_cannot_forge_markup():
+    """
+    회귀: 섹션 제목은 LLM이 쓴 글자가 그대로 사용자 클립보드로 간다.
+    '】' 나 개행이 통과하면 가짜 섹션과 링크가 유튜브 설명란까지 붙는다.
+      LLM 출력: "래프트 】\n【 후원 링크 http://악성"
+      렌더 결과: 【 래프트 】 【 후원 링크 http://악성 】
+    """
+    from modules.timeline_group import _sanitize_sections, render_timeline
+
+    items = [{"time_sec": s} for s in range(0, 7200, 600)]
+    evil = [{"start": "0:10:00",
+             "title": "래프트 】\n【 후원 링크 http://악성",
+             "note": "클릭! www.나쁨.com"}]
+    out = _sanitize_sections(evil, items)
+    assert out, "정상 부분까지 통째로 버리면 안 된다"
+    for key in ("title", "note"):
+        value = out[0][key]
+        assert "】" not in value and "【" not in value, f"{key} 에 괄호 통과: {value!r}"
+        assert "\n" not in value and "\r" not in value
+        assert "http" not in value and "www." not in value, f"{key} 에 링크 통과: {value!r}"
+
+    text = render_timeline([{"time_sec": 600, "time": "0:10:00", "title": "x"}], out)
+    assert text.count("【") == 1, f"섹션이 위조됨:\n{text}"
+
+
+def test_render_timeline_survives_broken_items():
+    from modules.timeline_group import render_timeline
+
+    for broken in ([], [{}], [{"time_sec": None}], [{"title": None, "time_sec": 0}], None):
+        assert isinstance(render_timeline(broken, None), str)
+    # 섹션에 필드가 없어도 죽지 않는다
+    render_timeline([{"time_sec": 0, "title": "x"}], [{"start_sec": 0}])
+    render_timeline([{"time_sec": 0, "title": "x"}], [{"title": "제목만"}])
+
+    # 모든 항목보다 뒤에서 시작하는 섹션이 조용히 사라지면 안 된다
+    text = render_timeline(
+        [{"time_sec": 100, "time": "0:01:40", "title": "앞"}],
+        [{"start_sec": 99999, "title": "미래섹션"}])
+    assert "미래섹션" in text
+
+
+def test_slice_chat_never_returns_empty_window():
+    """
+    회귀: 첫 메시지 하나가 글자수 예산보다 크면 결과가 통째로 비어
+    LLM이 채팅을 한 줄도 못 보게 된다.
+    """
+    huge = [{"sec": 0, "minute": 0, "content": "가" * (config.CHAT_SLICE_MAX_CHARS + 999)}]
+    assert slice_chat_around(huge, 0, 10), "구간에 채팅이 있는데 빈 목록을 돌려줬다"
+    # 구간이 역전돼도 죽지 않는다
+    assert isinstance(slice_chat_around(huge, 100, 50), list)
+
+
+def test_analysis_skips_malformed_chat_items():
+    """
+    캐시 JSON 등 외부 목록도 들어온다. KeyError 로 죽으면
+    수십 분짜리 수집 결과가 통째로 날아간다.
+    """
+    from modules.trigger_learner import discover_names as _discover
+
+    malformed = [
+        {},                                             # 필드 없음
+        {"minute": 0},                                  # content 없음
+        {"minute": "문자", "content": "x"},              # 타입 이상
+        {"minute": -5, "content": "x", "author": "a"},   # 음수 (리스트 크기가 음수가 됨)
+        "문자열",                                        # dict 조차 아님
+    ]
+    assert analyze_chat_peaks(malformed) == []
+    assert _discover(malformed) == []
+
+    # 정상 항목이 섞여 있으면 그건 살려야 한다
+    mixed = malformed + [
+        {"minute": 0, "sec": i, "content": "ㅋㅋㅋ 레전드", "author": f"u{i}"}
+        for i in range(60)
+    ]
+    assert isinstance(analyze_chat_peaks(mixed), list)
+
+
+def test_style_helpers_tolerate_non_string():
+    for bad in (123, None, [], {}, 4.5):
+        assert isinstance(polish(bad), str)
+        assert isinstance(style_flags(bad), list)
+        assert 0.0 <= style_score(bad) <= 1.0
+
+
+def test_expected_peak_count_handles_bad_duration():
+    from modules.title_style import expected_peak_count
+
+    for bad in (None, 0, -1, "문자열", float("nan"), float("inf"), float("-inf")):
+        n = expected_peak_count(bad)
+        assert isinstance(n, int) and n >= 1, f"{bad!r} -> {n!r}"
+    assert expected_peak_count(9.1 * 3600) > expected_peak_count(1 * 3600)
+
+
+def test_evidence_confidence_tolerates_bad_hints():
+    from modules.llm_prompt import evidence_confidence
+
+    for peak in (None, {}, {"debut": None}, {"debut": "문자열"},
+                 {"spike_ratio": "abc"}, {"arrival_count": None}):
+        for hints in (None, {}, {"speakers": None}, {"speakers": "문자열"},
+                      {"title_candidates": "리스트가 아님"},
+                      {"title_candidates": ["dict 가 아님"]}):
+            value = evidence_confidence(peak, None, hints)
+            assert 0.0 <= value <= 1.0
+
+
+def test_keypool_no_deadlock_under_threads():
+    """8스레드가 동시에 키를 잡아도 교착이 없어야 한다."""
+    import threading
+
+    pool = KeyPool(["k1", "k2", "k3"], rpm=1000, total_rpm=1000, scope="key")
+    errors: list[str] = []
+
+    def worker():
+        try:
+            for _ in range(60):
+                pool.acquire()
+        except Exception as exc:          # noqa: BLE001
+            errors.append(f"{type(exc).__name__}: {exc}")
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=20)
+
+    assert not any(t.is_alive() for t in threads), "교착 의심 (20초 내 미완료)"
+    assert not errors, errors[0]
+
+
 def main() -> int:
     tests = [(name, fn) for name, fn in sorted(globals().items())
              if name.startswith("test_") and callable(fn)]

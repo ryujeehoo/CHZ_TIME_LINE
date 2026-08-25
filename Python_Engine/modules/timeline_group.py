@@ -20,6 +20,7 @@ timeline_group.py - 평평한 타임라인을 사람이 쓰는 2단 구조로 �
 from __future__ import annotations
 
 import json
+import re
 
 import config
 from modules.title_style import polish
@@ -127,6 +128,26 @@ def build_sections(timeline: list[dict], api_key, provider: str = "nvidia",
     return _sanitize_sections(parsed, items)
 
 
+# 섹션 제목은 LLM이 자유롭게 쓴 글자가 그대로 사용자 클립보드로 갑니다.
+# 여기에 '】' 나 개행이 들어가면 렌더 결과가 이렇게 됩니다.
+#   LLM 출력: "래프트 】\n【 후원 링크 http://악성"
+#   렌더 결과: 【 래프트 】 【 후원 링크 http://악성 】
+# 가짜 섹션과 링크가 유튜브 설명란까지 그대로 붙습니다. 실측으로 확인했습니다.
+_MARKUP = re.compile(r"[【】\[\]\r\n\t]+")
+_URLISH = re.compile(r"(?:https?://|www\.)\S*", re.IGNORECASE)
+
+
+def _strip_markup(text) -> str:
+    """섹션 표기를 위조할 수 있는 문자와 링크를 제거합니다."""
+    if text is None:
+        return ""
+    if not isinstance(text, str):
+        text = str(text)
+    text = _URLISH.sub("", text)
+    text = _MARKUP.sub(" ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def _extract(text: str) -> list:
     from modules.utils import extract_json_object
     parsed = extract_json_object(text or "")
@@ -148,7 +169,7 @@ def _sanitize_sections(raw: list, items: list[dict]) -> list[dict]:
     for entry in raw:
         if not isinstance(entry, dict):
             continue
-        title = polish(str(entry.get("title") or ""))
+        title = polish(_strip_markup(entry.get("title")))
         if not title or len(title) > 30:
             continue
 
@@ -156,7 +177,7 @@ def _sanitize_sections(raw: list, items: list[dict]) -> list[dict]:
         # 목록에 없는 시각이면 가장 가까운 실제 항목으로 붙입니다 (환각 방어)
         start = min(valid_secs, key=lambda s: abs(s - start))
 
-        note = str(entry.get("note") or "").strip()[:40]
+        note = _strip_markup(entry.get("note"))[:40]
         out.append({"start_sec": start, "start": sec_to_hms(start),
                     "title": title, "note": note})
 
@@ -184,27 +205,41 @@ def render_timeline(timeline: list[dict], sections: list[dict] | None = None,
     """
     from modules.utils import TYPE_META
 
-    sections = sorted(sections or [], key=lambda s: s["start_sec"])
-    ordered = sorted(timeline, key=lambda x: x.get("time_sec", 0))
+    sections = sorted([s for s in (sections or []) if isinstance(s, dict)],
+                      key=lambda s: s.get("start_sec") or 0)
+    ordered = sorted([i for i in (timeline or []) if isinstance(i, dict)],
+                     key=lambda x: x.get("time_sec") or 0)
     lines: list[str] = []
     next_section = 0
 
     for item in ordered:
-        sec = item.get("time_sec", 0)
-        while next_section < len(sections) and sections[next_section]["start_sec"] <= sec:
-            section = sections[next_section]
-            header = f"【 {section['title']} 】"
-            if section.get("note"):
-                header += f" {section['note']}"
-            lines.append("")
-            lines.append(header)
+        sec = item.get("time_sec") or 0
+        while (next_section < len(sections)
+               and (sections[next_section].get("start_sec") or 0) <= sec):
+            lines.extend(_section_lines(sections[next_section]))
             next_section += 1
 
         stamp = item.get("time") or sec_to_hms(sec)
-        title = item.get("title", "")
+        title = item.get("title") or ""
         if with_icons:
             title = f"{TYPE_META.get(item.get('type', ''), {}).get('icon', '')} {title}".strip()
         prefix = "- " if item.get("level") == 1 else ""
         lines.append(f"{prefix}{stamp} {title}")
 
+    # 마지막 항목보다 뒤에서 시작하는 섹션이 조용히 사라지지 않게 끝에 붙입니다.
+    for section in sections[next_section:]:
+        lines.extend(_section_lines(section))
+
     return "\n".join(lines).strip()
+
+
+def _section_lines(section: dict) -> list[str]:
+    """섹션 헤더 두 줄(빈 줄 + 【 제목 】)을 만듭니다. 제목이 비면 아무것도 안 냅니다."""
+    title = str(section.get("title") or "").strip()
+    if not title:
+        return []
+    header = f"【 {title} 】"
+    note = str(section.get("note") or "").strip()
+    if note:
+        header += f" {note}"
+    return ["", header]

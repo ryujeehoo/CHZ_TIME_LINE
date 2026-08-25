@@ -206,6 +206,11 @@ def analyze_chat_peaks(chat_log: list[dict],
     반환 항목은 문자열이 아니라 '초 단위 정수'를 기준으로 삼습니다.
     (기존 코드의 시간 문자열 파싱 오류를 원천 차단)
     """
+    # 캐시 JSON 등 외부에서 온 목록도 받을 수 있으므로 형태가 깨진 항목은 건너뜁니다.
+    # (KeyError 로 죽으면 수십 분짜리 수집 결과가 통째로 날아갑니다)
+    chat_log = [c for c in (chat_log or [])
+                if isinstance(c, dict) and isinstance(c.get("minute"), int)
+                and c["minute"] >= 0 and isinstance(c.get("content"), str)]
     if not chat_log:
         return []
 
@@ -416,7 +421,11 @@ def slice_chat_around(chat_log: list[dict], start_sec: int, end_sec: int,
     trimmed: list[dict] = []
     for item in window:
         used += len(item.get("content", "")) + 20   # 시각·닉네임 오버헤드 감안
-        if used > budget:
+        if used > budget and trimmed:
             break
         trimmed.append(item)
+        # 첫 항목 하나가 예산보다 크더라도 빈 목록을 돌려주면 안 됩니다.
+        # LLM이 채팅을 한 줄도 못 보게 되어 그 구간이 통째로 무의미해집니다.
+        if used > budget:
+            break
     return trimmed
