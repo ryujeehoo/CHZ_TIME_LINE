@@ -70,7 +70,7 @@ def main() -> int:
     url = f"{config.CHZZK_API_BASE}/service/v1/videos/{video_no}/chats"
     try:
         response = session.get(
-            url, params={"playerMessageTime": 0, "previousVideoChatSize": 0}, timeout=10
+            url, params={"playerMessageTime": 0}, timeout=10
         )
     except Exception as exc:
         print(f"  ❌ 네트워크 오류: {exc}")

@@ -37,8 +37,11 @@ def fetch_chzzk_chat(video_no: str,
     치지직 다시보기 채팅을 처음부터 끝까지 수집합니다.
 
     페이징은 playerMessageTime(영상 재생 위치, ms) 커서 방식입니다.
-      GET /service/v1/videos/{videoNo}/chats?playerMessageTime={ms}&previousVideoChatSize=0
+      GET /service/v1/videos/{videoNo}/chats?playerMessageTime={ms}
     응답의 content.nextPlayerMessageTime 이 다음 커서이며, None이면 종료입니다.
+
+    ⚠️ previousVideoChatSize 를 같이 보내면 서버가 400("잘못된 값을 입력했습니다")을
+       돌려줍니다. 실측으로 확인했습니다. 파라미터는 playerMessageTime 하나만 보냅니다.
     """
     progress = progress or _noop
     should_cancel = should_cancel or (lambda: False)
@@ -56,7 +59,7 @@ def fetch_chzzk_chat(video_no: str,
         if should_cancel():
             break
 
-        params = {"playerMessageTime": cursor, "previousVideoChatSize": 0}
+        params = {"playerMessageTime": cursor}
         try:
             response = session.get(url, params=params, timeout=10)
         except requests.RequestException as exc:
