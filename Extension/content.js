@@ -246,7 +246,7 @@
               <h4>🎯 분석</h4>
               <label class="set-row range">
                 <span>최대 타임라인 <b data-el="v-maxPeaks">25</b>개</span>
-                <input type="range" data-set="maxPeaks" min="5" max="60" step="1">
+                <input type="range" data-set="maxPeaks" min="5" max="200" step="5">
               </label>
               <label class="set-row range">
                 <span>탐지 민감도 <b data-el="v-sensitivity">보통</b></span>
