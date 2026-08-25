@@ -34,9 +34,10 @@ from modules.utils import hms_to_sec, sec_to_hms, similarity  # noqa: E402
 
 LINE = "=" * 66
 
-_TIME_LINE = re.compile(r"^(-\s*)?((?:\d+:)?\d{1,2}:\d{2})\s+(.*)$")
+# 시각 뒤에 하이픈을 붙이는 표기도 있습니다: "7:25- 뽀찌 안주시나요?"
+_TIME_LINE = re.compile(r"^(-\s*)?((?:\d+:)?\d{1,2}:\d{2})\s*[-–—.]?\s+(.*)$")
 _SECTION = re.compile(r"^【\s*(.*?)\s*】\s*(.*)$")
-_LEADING_DUP_TIME = re.compile(r"^((?:\d+:)?\d{1,2}:\d{2})\s+(.*)$")
+_LEADING_DUP_TIME = re.compile(r"^((?:\d+:)?\d{1,2}:\d{2})\s*[-–—.]?\s+(.*)$")
 
 
 # ------------------------------------------------------------------ 파싱

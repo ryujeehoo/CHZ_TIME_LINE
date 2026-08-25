@@ -497,7 +497,7 @@ def test_style_checker_accepts_real_human_titles():
     if not fixtures:
         return  # 정답 데이터가 없는 환경에서는 건너뜀
 
-    pattern = re.compile(r"^(?:-\s*)?(?:\d+:)?\d{1,2}:\d{2}\s+(.*)$")
+    pattern = re.compile(r"^(?:-\s*)?(?:\d+:)?\d{1,2}:\d{2}\s*[-–—.]?\s+(.*)$")
     checked = 0
 
     for fixture in fixtures:
@@ -663,7 +663,7 @@ def test_attach_subitems_matches_human_nesting():
     if not fixture.exists():
         return
 
-    pattern = re.compile(r"^(-\s*)?((?:\d+:)?\d{1,2}:\d{2})\s+(.*)$")
+    pattern = re.compile(r"^(-\s*)?((?:\d+:)?\d{1,2}:\d{2})\s*[-–—.]?\s+(.*)$")
     truth = []
     for line in fixture.read_text(encoding="utf-8").splitlines():
         line = line.strip()
