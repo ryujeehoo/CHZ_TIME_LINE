@@ -146,9 +146,12 @@ Python_Engine/
   main.py           FastAPI 엔드포인트
   config.py         모든 설정 한 곳에
   modules/          chat_crawler · downloader · stt_engine · llm_prompt
-                    trigger_learner · task_store · pipeline · utils
+                    trigger_learner · title_style · timeline_group
+                    task_store · pipeline · utils · chzzk_api
   tools/            find_models.py · check_chzzk.py
-  tests/            의존성 없이 도는 단위 테스트
+                    score_timeline.py · check_rpm.py
+  tests/            의존성 없이 도는 단위 테스트 (46개)
+    fixtures/       사람이 쓴 정답 타임라인 3편 (말투 학습·검증용)
 docs/               설계 문서
 worklog/            작업 기록 (시간순 요약)
 _legacy/            초기 코드 조각 (참고용, 실행 안 됨)
@@ -161,7 +164,8 @@ _legacy/            초기 코드 조각 (참고용, 실행 안 됨)
 | 증상 | 원인 / 해결 |
 |---|---|
 | 패널에 "엔진 꺼짐" | `python main.py` 가 안 떠 있음 |
-| API 키 401/403 | 키 만료 또는 무료 크레딧 소진. 새로 발급 후 `find_models.py` 로 확인 |
+| API 키 401 | 키가 틀렸습니다. 다시 확인해 주세요 |
+| API 키 403 | **대개 키가 아니라 모델 문제입니다.** `/v1/models` 는 95개를 보여주지만 실제로 호출되는 건 9개뿐이었습니다. `find_models.py` 로 되는 모델을 찾아 바꿔 보세요. 그래도 안 되면 크레딧 소진입니다 |
 | 429 | 키당 RPM 초과. 설정에 키를 하나 더 넣거나 `CHZZK_LLM_RPM` 을 낮추세요 |
 | 첫 호출이 40초 넘게 걸림 | NIM 콜드스타트. 정상입니다 (타임아웃 기본 150초) |
 | "채팅을 한 건도 수집하지 못했습니다" | 채팅 다시보기가 없는 VOD이거나 비공개. `check_chzzk.py` 로 확인 |
