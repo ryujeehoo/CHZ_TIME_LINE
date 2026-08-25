@@ -130,12 +130,17 @@ def load_key_from_env_files() -> str:
         import os
         if os.environ.get(name):
             return os.environ[name]
+    # 키를 여러 줄 적어둘 수 있습니다 (NVIDIA_API_KEY, NVIDIA_API_KEY_2 ...).
+    # 하나만 읽으면 죽은 키에 걸려 '전부 실패'로 보일 수 있습니다. 실제로 그랬습니다.
     env_path = config.BASE_DIR / ".env"
+    found: list[str] = []
     if env_path.exists():
         for line in env_path.read_text(encoding="utf-8-sig").splitlines():
-            if line.strip().startswith(("NVIDIA_API_KEY", "CHZZK_API_KEY")):
-                return line.split("=", 1)[1].strip().strip('"').strip("'")
-    return ""
+            if line.strip().startswith(("NVIDIA_API_KEY", "CHZZK_API_KEY")) and "=" in line:
+                value = line.split("=", 1)[1].strip().strip('"').strip("'")
+                if value and value not in found:
+                    found.append(value)
+    return "\n".join(found)
 
 
 def fetch_catalog(url_base: str) -> list[str]:

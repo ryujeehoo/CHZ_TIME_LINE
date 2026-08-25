@@ -149,6 +149,7 @@ class KeyPool:
         self._limiters = {key: RateLimiter(rpm) for key in unique}
         self._cooldown: dict[str, float] = {key: 0.0 for key in unique}
         self._dead: set[str] = set()
+        self._rejects: dict[str, int] = {}
         self._cursor = 0
         self._lock = threading.Lock()
 
@@ -161,6 +162,26 @@ class KeyPool:
         with self._lock:
             self._dead.add(key)
         print(f"[llm] 키 {key[:10]}... 비활성화 (인증 거부). 남은 키 {len(self.alive)}개")
+
+    def mark_rejected(self, key: str, permanent: bool = False) -> None:
+        """
+        거부당한 키를 처리합니다.
+
+        401은 확실한 인증 실패라 바로 폐기합니다.
+        403은 '이 모델에 권한 없음'일 수도 있어서 두 번 연속 맞을 때만 폐기합니다.
+        (모델 하나 잘못 골랐다고 멀쩡한 키를 전부 죽이면 안 됩니다)
+        """
+        if permanent:
+            self.mark_dead(key)
+            return
+        with self._lock:
+            self._rejects[key] = self._rejects.get(key, 0) + 1
+            count = self._rejects[key]
+        if count >= 2:
+            self.mark_dead(key)
+        else:
+            self.cool_down(key, 10.0)
+            print(f"[llm] 키 {key[:10]}... 거부됨(403). 모델 권한 문제일 수 있어 보류합니다.")
 
     def cool_down(self, key: str, seconds: float) -> None:
         with self._lock:
@@ -299,14 +320,22 @@ def _post_with_retry(url: str, pool: "KeyPool", payload: dict) -> dict[str, Any]
             return response.json()
 
         if response.status_code in (401, 403):
-            pool.mark_dead(key)                   # 이 키는 버리고 다른 키로 계속
-            last_error = LLMError(
-                "API 키가 거부되었습니다(401/403). 키가 만료됐거나 무료 크레딧이 "
-                "소진됐을 수 있습니다. build.nvidia.com에서 새 키를 발급받아 주세요."
+            # ⚠️ 403은 '키가 죽음'과 '이 모델에 접근 권한이 없음'을 구분해주지 않습니다.
+            #    NVIDIA는 두 경우 모두 {"status":403,"detail":"Authorization failed"} 를 줍니다.
+            #    실측: /v1/models 는 95개를 보여주는데 실제로 호출되는 건 9개뿐이었습니다.
+            #    그래서 모델 탓일 수 있는 403으로 멀쩡한 키를 영구 폐기하지 않습니다.
+            pool.mark_rejected(key, permanent=(response.status_code == 401))
+            model_name = payload.get("model", "?")
+            if pool.alive:
+                last_error = LLMError(f"HTTP {response.status_code} (키 거부 또는 모델 권한 없음)")
+                continue
+            raise LLMError(
+                f"모든 키가 '{model_name}' 호출을 거부당했습니다(HTTP {response.status_code}).\n"
+                "  · 키는 멀쩡한데 그 모델만 안 열린 경우가 많습니다. "
+                "다른 모델로 바꿔 보세요.\n"
+                "  · 실제로 호출되는 모델 목록은 tools/find_models.py 로 확인할 수 있습니다.\n"
+                "  · 키 자체가 만료·소진됐다면 build.nvidia.com에서 새로 발급받아 주세요."
             )
-            if not pool.alive:
-                raise last_error
-            continue
 
         if response.status_code == 429:
             retry_after = response.headers.get("Retry-After")
@@ -489,10 +518,23 @@ def verify_api_key(api_key, provider: str = "nvidia",
         if response.status_code == 200:
             alive += 1
             results.append(f"{label} 정상")
-        elif response.status_code in (401, 403):
-            results.append(f"{label} 거부됨(만료/크레딧 소진)")
-        elif response.status_code == 404:
-            results.append(f"{label} 모델 없음")
+        elif response.status_code == 401:
+            results.append(f"{label} 인증 실패(키가 틀림)")
+        elif response.status_code == 403:
+            # 키가 죽은 건지 모델이 안 열린 건지 403만으로는 알 수 없습니다.
+            # 모델 목록 조회로 갈라봅니다. 목록이 되면 키는 살아 있는 겁니다.
+            note = "만료/크레딧 소진"
+            try:
+                probe = requests.get(
+                    provider_cfg["url"].replace("/chat/completions", "/models"),
+                    headers={"Authorization": f"Bearer {key}"}, timeout=20)
+                if probe.status_code == 200:
+                    note = "키는 살아있음 · 이 모델에 접근 권한 없음"
+            except requests.RequestException:
+                pass
+            results.append(f"{label} 거부됨({note})")
+        elif response.status_code in (404, 410):
+            results.append(f"{label} 모델 없음/내려감")
         else:
             results.append(f"{label} HTTP {response.status_code}")
 

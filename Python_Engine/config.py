@@ -222,7 +222,9 @@ CHUNK_DURATION_SEC = _env_int("CHZZK_CHUNK_DURATION", 240)    # 분석 길이(�
 LLM_PROVIDERS = {
     "nvidia": {
         "url": "https://integrate.api.nvidia.com/v1/chat/completions",
-        "model": _env_str("CHZZK_NVIDIA_MODEL", "meta/llama-3.1-70b-instruct"),
+        # ⚠️ /v1/models 목록에 있다고 호출까지 되는 게 아닙니다. 무료 티어는 일부만 열립니다.
+        #    실측으로 호출까지 확인된 모델만 기본값으로 씁니다. (tools/find_models.py)
+        "model": _env_str("CHZZK_NVIDIA_MODEL", "meta/llama-3.3-70b-instruct"),
         "label": "NVIDIA NIM",
     },
     "openai": {
