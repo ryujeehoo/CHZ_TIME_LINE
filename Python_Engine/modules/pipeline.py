@@ -78,8 +78,12 @@ def run_pipeline(task_id: str, vod_url: str, api_key: str,
 
         # 사전에 없는 이름도 잡아내기 위해 채팅에서 직접 이름을 학습합니다.
         # (방송 주인장 본인 이름은 제외해야 매 분 걸려서 노이즈가 됩니다)
+        # 제목의 "(w. 모라라, 해블린)" 표기는 공짜로 얻는 정답이라 같이 넘깁니다.
+        # 합방처럼 게스트가 내내 있는 경우엔 채팅 통계만으로는 못 잡습니다.
         discovered = trigger_learner.discover_names(
-            chat_log, exclude={meta.get("channel", ""), meta.get("title", "")[:6]}
+            chat_log,
+            exclude={meta.get("channel", ""), meta.get("title", "")[:6]},
+            title=meta.get("title", ""),
         )
         promoted = trigger_learner.save_learned(discovered)
         extra_aliases = trigger_learner.active_aliases([d["name"] for d in discovered])
@@ -191,6 +195,13 @@ def _generate_titles(task_id, stt_results, chat_log, api_key, provider, model, c
             "arrival_count": peak.get("arrival_count", 0),
             # 시청자들이 만들어낸 표현을 제목 후보로 올려줍니다.
             "title_candidates": trigger_learner.extract_title_candidates(sliced),
+            # 스트리머/매니저가 직접 친 채팅은 드물어서(15시간에 100여 건)
+            # 나왔다는 것 자체가 신호입니다.
+            "insider_chats": [
+                c for c in sliced
+                if c.get("role") in (trigger_learner.ROLE_STREAMER,
+                                     trigger_learner.ROLE_MANAGER)
+            ][:6],
         }
         return llm_prompt.generate_timeline_chapter(
             key_pool, dialogue, sliced, peak, provider, model, hints

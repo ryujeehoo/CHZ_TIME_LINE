@@ -230,6 +230,10 @@ def format_data_for_llm(dialogue_log: list[dict], chat_log: list[dict],
                              f"\"{candidate['text']}\"  ← 이 장면의 별명일 가능성 높음")
             else:
                 lines.append(f"- 구간에서 가장 내용 있는 채팅: \"{candidate['text']}\"")
+        for chat in hints.get("insider_chats") or []:
+            who = ("방송인 본인" if chat.get("role") == "streamer" else "매니저(대개 동료 스트리머)")
+            lines.append(f"- [{chat.get('time','')}] {who} '{chat.get('author','')}' 가 "
+                         f"직접 친 채팅: \"{chat.get('content','')}\"")
         for trigger in hints.get("verbal") or []:
             lines.append(f"- [{trigger['time']}] {trigger['label']} 로 보이는 발언: "
                          f"\"{trigger['quote']}\"")

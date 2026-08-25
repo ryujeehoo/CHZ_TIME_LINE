@@ -152,16 +152,22 @@ def _parse_chat_item(raw: dict) -> dict | None:
     except (TypeError, ValueError):
         offset_ms = 0
 
+    profile = raw.get("profile")
+    if isinstance(profile, str) and profile.strip().startswith("{"):
+        try:
+            profile = json.loads(profile)
+        except json.JSONDecodeError:
+            profile = None
+
     nickname = raw.get("nickname")
-    if not nickname:
-        profile = raw.get("profile")
-        if isinstance(profile, str) and profile.strip().startswith("{"):
-            try:
-                profile = json.loads(profile)
-            except json.JSONDecodeError:
-                profile = None
-        if isinstance(profile, dict):
-            nickname = profile.get("nickname")
+    role = "common_user"
+    if isinstance(profile, dict):
+        nickname = nickname or profile.get("nickname")
+        # 치지직은 채팅 역할을 그대로 내려줍니다. 실측으로 확인한 값:
+        #   common_user / streamer / streaming_chat_manager
+        # 매니저는 대개 다른 스트리머입니다. 실제로 매니저 6명 중 5명이
+        # 사람이 쓴 정답 타임라인의 제목 그 자체였습니다. (니니아·유세라·소니쇼·만디·연리)
+        role = str(profile.get("userRoleCode") or "common_user")
 
     # 도배 방어: 지나치게 긴 메시지는 앞부분만 남깁니다.
     # 정상 채팅은 몇 글자라 잘릴 일이 없고, 1000자 도배만 걸립니다.
@@ -177,6 +183,7 @@ def _parse_chat_item(raw: dict) -> dict | None:
         "time": sec_to_hms(offset_sec),
         "author": nickname or "익명",
         "content": message,
+        "role": role,
     }
 
 

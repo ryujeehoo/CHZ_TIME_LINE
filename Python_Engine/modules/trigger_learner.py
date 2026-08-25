@@ -48,7 +48,23 @@ _STOPWORDS = {
     "왔다", "왔네", "왔어", "온다", "왔음", "오셨", "들어", "나감", "나갔", "간다",
     "했다", "하네", "한다", "했음", "된다", "됐다", "같다", "보다", "본다", "있다",
     "없다", "이다", "인듯", "하는", "하고", "해서", "그때", "지금", "다들", "모두",
+    # 뒤에 '야/아'가 붙어 호격처럼 보이는 용언 어간 ("있어야" -> "있어")
+    "있어", "없어", "해야", "가야", "와야", "봐야", "돼야", "되야", "하자", "가자",
+    "보자", "먹자", "자자", "말자", "알아", "몰라", "싫어", "좋아", "미안", "고마",
+    "그러", "이러", "저러", "아프", "빠르", "느리", "쉬워", "어려", "잘해", "못해",
 }
+
+
+# 사람만 이렇게 불립니다. "연리야", "봄냥아", "라라님" — 발전기·카레는 이렇게 안 부릅니다.
+_VOCATIVE = ("님아", "님", "야", "아", "쨩", "형", "누나", "언니")
+
+
+def _is_vocative(raw: str, stem: str) -> bool:
+    """'연리야' 처럼 부르는 형태였는지."""
+    if raw == stem:
+        return False
+    tail = raw[len(stem):]
+    return tail in _VOCATIVE
 
 
 def _strip_suffix(token: str) -> str:
@@ -59,12 +75,92 @@ def _strip_suffix(token: str) -> str:
     return token
 
 
+# VOD 제목에 게스트를 적어두는 관습이 있습니다. 공짜로 얻는 정답입니다.
+#   "260803 새벽세시 데바데 (w. 모라라, 해블린, 연리, 유봄냥)"
+#   "260822 4주년 기념 뒷풀이 / 래프트 (w. 유봄냥, 해블린, 연리)"
+# ⚠️ 교대(|)는 긴 것부터 써야 합니다. w\.? 를 앞에 두면 "with 뚜띠"에서 w만 먹고
+#    "ith 뚜띠"가 이름으로 잡힙니다. (테스트로 확인)
+_GUEST_BLOCK = re.compile(
+    r"[\(\[]\s*(?:with|위드|feat\.?|ft\.?|w\.|w\s)\s*[:.]?\s*([^)\]]+)[\)\]]",
+    re.IGNORECASE,
+)
+_GUEST_SPLIT = re.compile(r"\s*[,/·&]\s*|\s{2,}|\s+및\s+|\s+와\s+|\s+과\s+")
+
+
+def extract_guests_from_title(title: str) -> list[str]:
+    """
+    VOD 제목의 '(w. A, B, C)' 표기에서 게스트 이름을 뽑습니다.
+
+    채팅 통계로 이름을 찾는 건 합방처럼 '내내 같이 있는' 경우에 잘 안 됩니다.
+    (실측: 15.8시간 합방에서 게스트 4명 중 0명 검출. 언급이 고르게 퍼져서
+     버스트니스 신호가 안 잡힙니다.) 제목은 그 한계를 그냥 건너뜁니다.
+    """
+    if not title:
+        return []
+
+    names: list[str] = []
+    for block in _GUEST_BLOCK.findall(str(title)):
+        for piece in _GUEST_SPLIT.split(block):
+            name = piece.strip().strip("'\"`·")
+            # 뒤에 붙는 군더더기 제거: "유봄냥님", "해블린 님"
+            name = re.sub(r"\s*(님|씨|누나|형|언니|오빠)$", "", name).strip()
+            if 2 <= len(name) <= 8 and re.search(r"[가-힣A-Za-z]", name):
+                if name not in names:
+                    names.append(name)
+    return names
+
+
+ROLE_STREAMER = "streamer"
+ROLE_MANAGER = "streaming_chat_manager"
+
+# 닉네임에 붙는 군더더기. "만디 2" -> "만디", "연 리" -> "연리"
+_NICK_TAIL_NUM = re.compile(r"\s*\d+\s*$")
+_NICK_SPACE = re.compile(r"\s+")
+
+
+def _clean_nickname(nick: str) -> str:
+    nick = _NICK_TAIL_NUM.sub("", str(nick or "")).strip()
+    # 두 글자 이름을 띄어 쓴 경우가 흔합니다 ("연 리")
+    if len(_NICK_SPACE.sub("", nick)) <= 5:
+        nick = _NICK_SPACE.sub("", nick)
+    return nick.strip()
+
+
+def collect_chat_roles(chat_log: list[dict]) -> dict:
+    """
+    채팅 역할에서 이름을 뽑습니다. **지금까지 중 가장 정확한 이름 소스입니다.**
+
+    치지직은 profile.userRoleCode 로 역할을 내려줍니다.
+    매니저는 대개 그 방송인의 동료 스트리머라, 방송에 놀러오면 곧 타임라인 항목이 됩니다.
+    실측: 매니저 6명(니니아·만디·소니쇼·연리·용봉탕·유세라) 중 5명이
+          사람이 쓴 정답 타임라인의 제목 그 자체였습니다.
+
+    반환: {"streamer": 이름|None, "managers": [이름...], "streamer_says": [채팅...]}
+    """
+    streamer: str | None = None
+    managers: list[str] = []
+    said: list[dict] = []
+
+    for chat in chat_log:
+        role = chat.get("role")
+        if role == ROLE_STREAMER:
+            streamer = streamer or _clean_nickname(chat.get("author"))
+            said.append(chat)
+        elif role == ROLE_MANAGER:
+            name = _clean_nickname(chat.get("author"))
+            if name and name not in managers:
+                managers.append(name)
+
+    return {"streamer": streamer, "managers": managers, "streamer_says": said}
+
+
 def discover_names(chat_log: list[dict],
                    exclude: set[str] | None = None,
                    min_total: int = 12,
                    min_minutes: int = 2,
-                   min_burst: float = 4.0,
-                   top_n: int = 12) -> list[dict]:
+                   min_burst: float = 6.0,   # '가장 몰린 1분의 호명 수' 기준
+                   top_n: int = 12,
+                   title: str | None = None) -> list[dict]:
     """
     채팅에서 '사람 이름처럼 불린' 토큰을 찾아냅니다.
 
@@ -78,6 +174,8 @@ def discover_names(chat_log: list[dict],
 
     per_minute: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
     totals: dict[str, int] = defaultdict(int)
+    vocatives: dict[str, int] = defaultdict(int)          # "연리야" 처럼 부른 횟수
+    speakers: dict[str, set] = defaultdict(set)           # 서로 다른 작성자 수
 
     for chat in chat_log:
         minute = chat["minute"]
@@ -90,11 +188,14 @@ def discover_names(chat_log: list[dict],
                 continue
             if any(token in name or name in token for name in exclude):
                 continue          # 방송 주인장 본인 이름은 제외
+            if _is_vocative(raw, token):
+                vocatives[token] += 1
             if token in seen_here:
                 continue          # 한 메시지 안 중복은 1회만
             seen_here.add(token)
             per_minute[token][minute] += 1
             totals[token] += 1
+            speakers[token].add(chat.get("author", ""))
 
     span = max(c["minute"] for c in chat_log) + 1
     results: list[dict] = []
@@ -109,24 +210,73 @@ def discover_names(chat_log: list[dict],
             continue
 
         peak_minute, peak_count = max(buckets.items(), key=lambda kv: kv[1])
-        mean = total / span
-        burst = peak_count / mean if mean > 0 else 0.0
-        if burst < min_burst:
-            continue              # 방송 내내 고르게 나오는 유행어 -> 이름 아님
-
-        # 등장 시점이 몇 군데에 몰려 있을수록 사람 이름일 가능성이 큽니다.
+        # ⚠️ 예전에는 burst = peak / (total/전체분) 이었는데, 15.8시간짜리에서는
+        #    평균이 0.02까지 깔려서 '드문 단어'가 전부 폭발로 보였습니다.
+        #    (실측: 파이썬·탄두리·크리퍼가 점수 1300으로 1위를 먹음)
+        #    영상 길이에 안 휘둘리도록 '가장 몰린 1분에 몇 번 불렸나'로 바꿉니다.
         concentration = peak_count / total
+        burst = peak_count * concentration
+        voc = vocatives.get(token, 0)
+        crowd = len(speakers[token])
+
+        # 두 가지 경로로 이름을 인정합니다.
+        #  (가) 버스트 — 갑자기 몰려서 불림. 난입·전화 손님이 여기 걸립니다.
+        #  (나) 호격  — "연리야", "봄냥아" 처럼 여러 사람이 '부릅니다'.
+        #       합방 게스트는 방송 내내 고르게 언급돼서 (가)로는 절대 안 잡힙니다.
+        #       (실측: 15.8시간 합방에서 게스트 4명 중 0명 검출)
+        #       발전기·카레 같은 명사는 이렇게 부르지 않으므로 구분이 됩니다.
+        called = voc >= 3 and crowd >= 3
+        if burst < min_burst and not called:
+            continue
+
+        score = burst * (0.5 + concentration)
+        if called:
+            score = max(score, 3.0 + voc * 0.4 + min(crowd, 30) * 0.1)
+
         results.append({
             "name": token,
             "total": total,
             "peak_minute": peak_minute,
             "peak_count": peak_count,
             "burst": round(burst, 2),
-            "score": round(burst * (0.5 + concentration), 2),
+            "vocative": voc,
+            "authors": crowd,
+            "source": "호격" if called and burst < min_burst else "버스트",
+            "score": round(score, 2),
         })
 
     results.sort(key=lambda r: r["score"], reverse=True)
-    return results[:top_n]
+    results = results[:top_n]
+
+    # 채팅 역할에서 얻은 이름은 통계보다 확실합니다. 가장 먼저 올립니다.
+    roles = collect_chat_roles(chat_log)
+    for manager in roles["managers"]:
+        if any(manager in r["name"] or r["name"] in manager for r in results):
+            continue
+        if any(manager in e or e in manager for e in exclude):
+            continue
+        results.insert(0, {
+            "name": manager, "total": totals.get(manager, 0), "peak_minute": 0,
+            "peak_count": 0, "burst": 0.0, "vocative": vocatives.get(manager, 0),
+            "authors": len(speakers.get(manager, ())), "source": "매니저",
+            "score": 100.0,
+        })
+
+    # 제목에 적힌 게스트는 통계와 무관하게 최우선으로 올립니다.
+    for guest in extract_guests_from_title(title or ""):
+        if any(guest in r["name"] or r["name"] in guest for r in results):
+            continue
+        # 이미 사전에 있는 이름은 토큰 집계에서 건너뛰므로 통계가 0으로 나옵니다.
+        already = guest in known
+        results.insert(0, {
+            "name": guest, "total": totals.get(guest, 0), "peak_minute": 0,
+            "peak_count": 0, "burst": 0.0, "vocative": vocatives.get(guest, 0),
+            "authors": len(speakers.get(guest, ())),
+            "source": "제목(사전등록됨)" if already else "제목",
+            "score": 99.0,
+        })
+
+    return results
 
 
 def load_learned() -> dict[str, int]:

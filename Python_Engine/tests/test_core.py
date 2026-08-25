@@ -23,6 +23,8 @@ import config
 from modules.chat_crawler import _merge_adjacent, _parse_chat_item, analyze_chat_peaks, slice_chat_around
 from modules.llm_prompt import KeyPool, RateLimiter, sanitize_chapter
 from modules.trigger_learner import (
+    collect_chat_roles,
+    extract_guests_from_title,
     discover_names,
     extract_title_candidates,
     find_verbal_triggers,
@@ -484,30 +486,38 @@ def test_style_flags_catch_llm_default_voice():
 
 def test_style_checker_accepts_real_human_titles():
     """
-    사람이 쓴 정답 타임라인 113건을 검사기가 통과시켜야 한다.
+    사람이 쓴 정답 타임라인을 검사기가 통과시켜야 한다. 방송별로 각각 확인한다.
     오탐률이 5%를 넘으면 검사기 규칙이 현실과 어긋난 것이다.
+
+    한 방송만 보면 과적합된다. 실제로 첫 방송만으로 만든 규칙이 두 번째 방송에서
+    11% 오탐을 냈고, 거기서 '등장'·'이야기'가 금지어가 아님을 알았다.
     """
     import re
-    fixture = (Path(__file__).resolve().parent
-               / "fixtures" / "gt_14833297_계춘회_4주년.txt")
-    if not fixture.exists():
+    fixtures = sorted((Path(__file__).resolve().parent / "fixtures").glob("gt_*.txt"))
+    if not fixtures:
         return  # 정답 데이터가 없는 환경에서는 건너뜀
 
     pattern = re.compile(r"^(?:-\s*)?(?:\d+:)?\d{1,2}:\d{2}\s+(.*)$")
-    titles = []
-    for line in fixture.read_text(encoding="utf-8").splitlines():
-        match = pattern.match(line.strip())
-        if match and match.group(1).strip():
-            titles.append(match.group(1).strip())
+    checked = 0
 
-    assert len(titles) >= 100, f"정답 파싱이 덜 됨: {len(titles)}건"
-    flagged = [t for t in titles if style_flags(t)]
-    rate = len(flagged) / len(titles)
-    assert rate <= 0.05, (
-        f"검사기가 사람 제목 {len(flagged)}/{len(titles)}건({rate:.1%})을 오탐. "
-        f"예: {flagged[:3]}"
-    )
-    assert sum(style_score(t) for t in titles) / len(titles) >= 0.95
+    for fixture in fixtures:
+        titles = []
+        for line in fixture.read_text(encoding="utf-8").splitlines():
+            match = pattern.match(line.strip())
+            if match and match.group(1).strip():
+                titles.append(match.group(1).strip())
+
+        assert len(titles) >= 50, f"{fixture.name} 파싱이 덜 됨: {len(titles)}건"
+        flagged = [t for t in titles if style_flags(t)]
+        rate = len(flagged) / len(titles)
+        assert rate <= 0.05, (
+            f"{fixture.name}: 사람 제목 {len(flagged)}/{len(titles)}건({rate:.1%})을 오탐. "
+            f"예: {flagged[:3]}"
+        )
+        assert sum(style_score(t) for t in titles) / len(titles) >= 0.95
+        checked += 1
+
+    assert checked >= 1
 
 
 def test_generate_titles_passes_keypool_not_executor():
@@ -748,6 +758,113 @@ def test_render_timeline_uses_human_notation():
     assert "0:01:40 니니아" in text
     # 섹션 헤더는 해당 항목 앞에 와야 한다
     assert text.index("래프트") < text.index("고래다!")
+
+
+
+# ==================================================================== 게스트 이름
+def test_extract_guests_from_title():
+    """VOD 제목의 '(w. A, B, C)' 표기는 공짜로 얻는 정답이다."""
+    assert extract_guests_from_title(
+        "260803 새벽세시 데바데 (w. 모라라, 해블린, 연리, 유봄냥)"
+    ) == ["모라라", "해블린", "연리", "유봄냥"]
+    assert extract_guests_from_title(
+        "260822 4주년 기념 뒷풀이 / 래프트 (w. 유봄냥, 해블린, 연리)"
+    ) == ["유봄냥", "해블린", "연리"]
+    # 다른 표기들
+    assert extract_guests_from_title("공포게임 [with 뚜띠]") == ["뚜띠"]
+    assert extract_guests_from_title("합방 (feat. 아이네 / 징버거)") == ["아이네", "징버거"]
+    assert extract_guests_from_title("노래방 (w. 유봄냥님)") == ["유봄냥"]
+    # 게스트 표기가 없으면 빈 목록
+    assert extract_guests_from_title("그냥 혼자 하는 방송") == []
+    assert extract_guests_from_title("") == []
+
+
+def test_discover_names_finds_steady_cohosts():
+    """
+    회귀: 합방 게스트는 방송 내내 고르게 언급돼서 버스트니스로는 안 잡힌다.
+    (실측: 15.8시간 합방에서 게스트 4명 중 0명 검출)
+    제목 파싱과 호격("연리야") 두 경로로 잡아야 한다.
+    """
+    chat = []
+    # 200분 동안 고르게 언급되는 공동 방송인 — 버스트 신호가 없다
+    for minute in range(0, 200, 4):
+        chat.append({"minute": minute, "sec": minute * 60, "author": f"시청자{minute % 40}",
+                     "content": "초코냥아 이쪽"})
+    # 같은 빈도의 일반 명사 (호격으로는 안 부른다)
+    for minute in range(0, 200, 4):
+        chat.append({"minute": minute, "sec": minute * 60, "author": f"시청자{minute % 40}",
+                     "content": "발전기 돌려"})
+
+    found = discover_names(chat, title="데바데 (w. 모라라)")
+    names = {n["name"] for n in found}
+    assert "초코냥" in names, f"호격으로 불린 이름을 놓침: {names}"
+    assert "모라라" in names, "제목의 게스트를 놓침"
+    assert "발전기" not in names, "호격 아닌 일반 명사가 이름으로 잡힘"
+
+
+def test_burst_score_is_length_independent():
+    """
+    회귀: 예전 burst = peak/(total/전체분) 는 영상이 길수록 값이 폭발해서
+    드문 단어가 전부 1위를 먹었다. (15.8시간에서 점수 1300)
+    """
+    def build(total_minutes):
+        chat = []
+        for i in range(26):     # 5분에 26번 몰려서 불림 = 진짜 등장
+            chat.append({"minute": 5, "sec": 300 + i, "author": f"u{i}",
+                         "content": "칠구링 왔다"})
+        chat.append({"minute": total_minutes - 1, "sec": (total_minutes - 1) * 60,
+                     "author": "u0", "content": "끝"})
+        return chat
+
+    short = {n["name"]: n["burst"] for n in discover_names(build(60))}
+    long = {n["name"]: n["burst"] for n in discover_names(build(950))}
+    assert "칠구링" in short and "칠구링" in long
+    assert abs(short["칠구링"] - long["칠구링"]) < 1.0, (
+        f"영상 길이에 따라 버스트가 달라짐: 60분 {short['칠구링']} vs 950분 {long['칠구링']}")
+    assert long["칠구링"] < 100, f"버스트 값이 비정상적으로 큼: {long['칠구링']}"
+
+
+
+def test_collect_chat_roles_finds_managers():
+    """
+    치지직은 profile.userRoleCode 로 역할을 준다.
+    매니저는 대개 동료 스트리머라 이름 소스로서 가장 정확하다.
+    (실측: 매니저 6명 중 5명이 정답 타임라인 제목 그 자체)
+    """
+    chat = [
+        {"minute": 0, "sec": 0, "author": "계춘회", "content": "비상",
+         "role": "streamer"},
+        {"minute": 1, "sec": 60, "author": "만디 2", "content": "ㅋㅋ",
+         "role": "streaming_chat_manager"},
+        {"minute": 2, "sec": 120, "author": "연 리", "content": "fm이뭐야??",
+         "role": "streaming_chat_manager"},
+        {"minute": 3, "sec": 180, "author": "그냥시청자", "content": "ㅋㅋㅋ",
+         "role": "common_user"},
+        {"minute": 4, "sec": 240, "author": "만디 2", "content": "또",
+         "role": "streaming_chat_manager"},
+    ]
+    roles = collect_chat_roles(chat)
+    assert roles["streamer"] == "계춘회"
+    # 닉네임 군더더기 정리: "만디 2" -> "만디", "연 리" -> "연리"
+    assert roles["managers"] == ["만디", "연리"], roles["managers"]
+    assert len(roles["streamer_says"]) == 1
+    assert roles["streamer_says"][0]["content"] == "비상"
+
+    # 역할 정보가 없는 옛 데이터에서도 죽지 않아야 한다
+    empty = collect_chat_roles([{"minute": 0, "sec": 0, "author": "a", "content": "b"}])
+    assert empty["streamer"] is None and empty["managers"] == []
+    assert collect_chat_roles([])["managers"] == []
+
+
+def test_discover_names_promotes_managers():
+    chat = [{"minute": i, "sec": i * 60, "author": "시청자", "content": "ㅋㅋ",
+             "role": "common_user"} for i in range(30)]
+    chat.append({"minute": 5, "sec": 300, "author": "소니쇼", "content": "헉",
+                 "role": "streaming_chat_manager"})
+    found = discover_names(chat)
+    assert "소니쇼" in {n["name"] for n in found}
+    top = found[0]
+    assert top["source"] == "매니저", f"매니저가 최우선이어야 함: {top}"
 
 
 def main() -> int:
