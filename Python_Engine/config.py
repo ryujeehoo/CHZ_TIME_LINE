@@ -197,10 +197,28 @@ CHUNK_LEAD_SEC = _env_int("CHZZK_CHUNK_LEAD", 60)             # 피크 이전 �
 CHUNK_DURATION_SEC = _env_int("CHZZK_CHUNK_DURATION", 240)    # 분석 길이(총 4분)
 
 # ---------------------------------------------------------------- LLM
+# ------------------------------------------------------------------
+# 기본 모델은 tools/find_models.py 로 **실측해서** 정했습니다.
+# (NVIDIA 카탈로그 95개 중 채팅 가능 후보 26개를 실제 호출한 결과)
+#
+#   모델                                        점수  응답    비고
+#   openai/gpt-oss-20b                           99   1.9초
+#   meta/llama-3.1-70b-instruct                  98   2.5초  ← 기본값
+#   meta/llama-3.1-8b-instruct                   98   2.5초  가장 가벼움
+#   nvidia/llama-3.3-nemotron-super-49b-v1       98   2.7초
+#   minimaxai/minimax-m3                         97   3.3초
+#   google/gemma-4-31b-it                        90  59.7초  느림
+#   deepseek-ai/deepseek-v4-flash-0731           90  64.7초  느림
+#   moonshotai/kimi-k3                           90  81.2초  느림
+#
+# 404가 나는 모델이 많습니다. 카탈로그(/v1/models)는 인증 없이도 열리는
+# 공개 목록이라 "있다=쓸 수 있다"가 아닙니다. 반드시 find_models.py로 확인하세요.
+# nemotron-3 계열은 추론 텍스트를 길게 뱉어 JSON을 자주 어깁니다.
+# ------------------------------------------------------------------
 LLM_PROVIDERS = {
     "nvidia": {
         "url": "https://integrate.api.nvidia.com/v1/chat/completions",
-        "model": _env_str("CHZZK_NVIDIA_MODEL", "meta/llama-3.3-70b-instruct"),
+        "model": _env_str("CHZZK_NVIDIA_MODEL", "meta/llama-3.1-70b-instruct"),
         "label": "NVIDIA NIM",
     },
     "openai": {
@@ -223,10 +241,24 @@ LLM_MAX_TOKENS = _env_int("CHZZK_LLM_MAX_TOKENS", 900)
 # 너무 짧게 잡으면 멀쩡한 모델을 실패로 처리하게 됩니다.
 LLM_TIMEOUT = _env_int("CHZZK_LLM_TIMEOUT", 150)
 LLM_MAX_RETRY = _env_int("CHZZK_LLM_RETRY", 3)
-# NVIDIA 무료 티어 기본 한도는 계정 페이지 기준 **40 RPM** 입니다.
-# (build.nvidia.com 우측 상단 "Your API Rate Limit" 에서 본인 한도 확인 가능)
-# 재시도까지 감안해 한도보다 낮게 잡아야 429를 안 맞습니다.
-LLM_RPM = _env_int("CHZZK_LLM_RPM", 30)
+# ------------------------------------------------------------------
+# 분당 요청 수(RPM) 제한
+#
+# build.nvidia.com 은 "Your API Rate Limit: Up to 40 rpm" 을 **계정 정보 아래**에
+# 표시합니다. 즉 한도가 키 단위인지 계정 단위인지 문서상 확실하지 않습니다.
+#   · 계정 단위라면 → 키를 여러 개 만들어도 총량은 그대로입니다.
+#   · 키 단위라면   → 키 개수만큼 늘어납니다.
+#
+# 확인 전까지는 **계정 단위로 가정**하는 게 안전합니다. (429를 맞으면 그 구간
+# 소제목이 통째로 날아가므로, 조금 느린 편이 훨씬 낫습니다)
+# 실제로 어느 쪽인지는 아래로 직접 측정할 수 있습니다.
+#     python tools/check_rpm.py
+# 키 단위로 확인됐다면 CHZZK_LLM_RPM_SCOPE=key 로 바꾸세요.
+# ------------------------------------------------------------------
+LLM_RPM = _env_int("CHZZK_LLM_RPM", 30)              # 키 하나당 상한
+LLM_RPM_TOTAL = _env_int("CHZZK_LLM_RPM_TOTAL", 30)  # 계정 전체 상한
+# "account"(기본, 안전) | "key"(키 단위 한도가 확인된 경우)
+LLM_RPM_SCOPE = _env_str("CHZZK_LLM_RPM_SCOPE", "account").strip().lower()
 # 동시 호출 수. RPM이 낮으면 많이 띄워봐야 리미터에서 줄서기만 하므로 2가 적절합니다.
 LLM_CONCURRENCY = _env_int("CHZZK_LLM_CONCURRENCY", 2)
 

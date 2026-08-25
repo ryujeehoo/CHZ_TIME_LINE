@@ -165,6 +165,8 @@ def _generate_titles(task_id, stt_results, chat_log, api_key, provider, model, c
             "speakers": trigger_learner.summarize_speakers(dialogue),
             "verbal": trigger_learner.find_verbal_triggers(dialogue),
             "arrival_count": peak.get("arrival_count", 0),
+            # 시청자들이 만들어낸 표현을 제목 후보로 올려줍니다.
+            "title_candidates": trigger_learner.extract_title_candidates(sliced),
         }
         return llm_prompt.generate_timeline_chapter(
             pool, dialogue, sliced, peak, provider, model, hints

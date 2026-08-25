@@ -20,7 +20,13 @@ except Exception:
     pass
 
 from modules.chat_crawler import _merge_adjacent, _parse_chat_item, analyze_chat_peaks, slice_chat_around
-from modules.llm_prompt import RateLimiter, sanitize_chapter
+from modules.llm_prompt import KeyPool, RateLimiter, sanitize_chapter
+from modules.trigger_learner import (
+    discover_names,
+    extract_title_candidates,
+    find_verbal_triggers,
+    summarize_speakers,
+)
 from modules.task_store import TaskStore
 from modules.utils import (
     dedupe_timeline,
@@ -300,6 +306,121 @@ def test_rate_limiter():
         limiter.acquire()
     assert time.monotonic() - started < 0.2, "한도 내 요청이 지연됨"
     assert len(limiter._hits) == 3
+
+
+# ==================================================================== 트리거 학습
+def _msg(author, text):
+    return {"author": author, "content": text}
+
+
+def test_title_candidates_adopts_crowd_meme():
+    """여러 사람이 똑같이 친 말이 그 장면의 이름입니다."""
+    chat = [_msg("u1", "ㅋㅋㅋㅋㅋ"), _msg("u2", "ㅇㅇ"), _msg("u3", "오")]
+    chat += [_msg(f"v{i}", "대리 뛰다가 죽음") for i in range(8)]
+
+    candidates = extract_title_candidates(chat)
+    assert candidates
+    assert candidates[0]["text"] == "대리 뛰다가 죽음"
+    assert candidates[0]["kind"] == "복붙밈"
+    assert candidates[0]["authors"] == 8
+
+
+def test_title_candidates_ignores_single_spammer():
+    """한 명이 20번 도배한 건 여론이 아니라 광고입니다."""
+    chat = [_msg("스팸", "내 채널 놀러오세요") for _ in range(20)]
+    memes = [c for c in extract_title_candidates(chat) if c["kind"] == "복붙밈"]
+    assert not memes, "1인 도배가 밈으로 채택됨"
+
+
+def test_title_candidates_merge_tail_repeats():
+    """'왔네ㅋㅋㅋㅋ' 와 '왔네ㅋ' 는 같은 말로 묶여야 합니다."""
+    chat = [
+        _msg("u1", "현타 제대로 왔네ㅋㅋㅋㅋㅋ"),
+        _msg("u2", "현타 제대로 왔네ㅋㅋ"),
+        _msg("u3", "현타 제대로 왔네!!!"),
+    ]
+    candidates = extract_title_candidates(chat)
+    assert candidates and candidates[0]["authors"] == 3
+
+
+def test_title_candidates_reject_pure_reactions():
+    """순수 리액션은 제목이 될 수 없습니다."""
+    chat = [_msg(f"u{i}", "ㅋㅋㅋㅋㅋ") for i in range(20)]
+    chat += [_msg(f"w{i}", "ㄹㅈㄷ") for i in range(20)]
+    memes = [c for c in extract_title_candidates(chat) if c["kind"] == "복붙밈"]
+    assert not memes
+
+
+def test_discover_names_finds_burst_token():
+    """방송 내내 고른 단어는 유행어, 한 순간에 몰린 단어는 사람 이름입니다."""
+    chat = []
+    for minute in range(60):
+        chat += [dict(minute=minute, content="그래서 어떻게 됐는데") for _ in range(5)]
+    # 20분에 '핑맨'이 몰려서 불림
+    chat += [dict(minute=20, content="핑맨 왔다") for _ in range(30)]
+    # '개꿀잼'은 방송 내내 고르게 -> 이름 아님
+    for minute in range(60):
+        chat += [dict(minute=minute, content="개꿀잼") for _ in range(3)]
+
+    names = [n["name"] for n in discover_names(chat)]
+    assert "핑맨" in names, f"몰려서 불린 이름을 못 찾음: {names}"
+    assert "개꿀잼" not in names, "고르게 퍼진 유행어를 이름으로 오인"
+
+
+def test_verbal_triggers():
+    dialogue = [
+        {"time_sec": 100, "time": "00:01:40", "text": "아 그거 있잖아"},
+        {"time_sec": 160, "time": "00:02:40", "text": "잠깐 디코 들어가볼게"},
+        {"time_sec": 300, "time": "00:05:00", "text": "자 오늘 해볼 게임은 이거야"},
+    ]
+    hits = find_verbal_triggers(dialogue)
+    kinds = {h["type"] for h in hits}
+    assert "join" in kinds and "topic_change" in kinds
+    assert hits[0]["time_sec"] == 160        # 첫 트리거 시각이 정확해야 시작점 보정이 됨
+
+
+def test_summarize_speakers():
+    dialogue = [
+        {"speaker": "SPEAKER_00", "time_sec": 10},
+        {"speaker": "SPEAKER_00", "time_sec": 20},
+        {"speaker": "SPEAKER_01", "time_sec": 35},
+    ]
+    summary = summarize_speakers(dialogue)
+    assert summary["count"] == 2             # 목소리 2명 = 합방 신호
+    assert summary["first_seen"]["SPEAKER_01"] == 35
+
+
+def test_verbal_trigger_fixes_hallucinated_time():
+    """LLM이 엉뚱한 시간을 주면 말버릇 트리거 지점으로 교정되어야 합니다."""
+    peak = {"start_sec": 600, "end_sec": 840, "peak_sec": 660}
+    hints = {"verbal": [{"time_sec": 705, "time": "00:11:45",
+                         "type": "join", "label": "디스코드 합류", "quote": "디코 들어갈게"}]}
+    fixed = sanitize_chapter({"time": "23:59:59", "title": "말도 안 되는 시간"}, peak, hints)
+    assert fixed["time_sec"] == 705, "말버릇 트리거 시각으로 교정되지 않음"
+
+    # 트리거가 없으면 피크 시각으로
+    plain = sanitize_chapter({"time": "23:59:59", "title": "x"}, peak, {"verbal": []})
+    assert plain["time_sec"] == 660
+
+
+def test_keypool_rotation_and_failover():
+    pool = KeyPool(["A", "B"], rpm=10, total_rpm=10, scope="key")
+    assert [pool.acquire() for _ in range(4)] == ["A", "B", "A", "B"]
+    pool.mark_dead("A")
+    assert pool.alive == ["B"]
+    assert pool.acquire() == "B"
+
+
+def test_keypool_account_scope_caps_total():
+    """계정 단위 한도면 키를 늘려도 총량이 안 늘어야 합니다."""
+    pool = KeyPool(["A", "B"], rpm=100, total_rpm=3, scope="account")
+    for _ in range(3):
+        pool.acquire()
+    assert pool._total.try_acquire() is False, "계정 총량 상한이 안 걸림"
+
+    loose = KeyPool(["A", "B"], rpm=100, total_rpm=3, scope="key")
+    for _ in range(6):
+        loose.acquire()          # 키 단위면 3 x 2 = 6회까지 통과
 
 
 # ==================================================================== 진행률

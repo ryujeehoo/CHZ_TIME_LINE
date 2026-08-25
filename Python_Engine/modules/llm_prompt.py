@@ -45,6 +45,9 @@ STT(음성 텍스트)와 시청자 채팅을 보고 유튜브 챕터 1개를 만
 1. 이 구간에서 실제로 무슨 일이 있었는지 한 문장으로 파악해.
 2. 그 사건이 '처음 시작된' 타임스탬프를 STT 로그에서 골라. 로그에 실제로 있는 시각만 써.
 3. 소제목은 영상 보는 사람이 누르고 싶게 써. 12~25자.
+   · **여러 사람이 똑같이 친 말이 단서로 주어졌으면 그걸 최우선으로 살려 써.**
+     시청자가 붙인 별명이 곧 그 장면의 이름이야. 그대로 쓰거나 살짝 다듬는 정도가 제일 좋아.
+     (단, 욕설·비방·특정인 조롱은 순화하고, 뜻이 안 통하면 쓰지 마)
    · 자료에 없는 사실을 지어내지 마. 이름이 확실하지 않으면 이름을 쓰지 마.
    · "게스트 등장" 처럼 밋밋해도, 틀린 이름을 넣는 것보단 나아.
 4. type 분류:
@@ -99,6 +102,12 @@ class RateLimiter:
         while not self.try_acquire():
             time.sleep(max(0.05, min(self.wait_time(), 60.0)))
 
+    def refund(self) -> None:
+        """try_acquire로 잡았지만 실제로 쓰지 않은 슬롯을 되돌려 놓습니다."""
+        with self._lock:
+            if self._hits:
+                self._hits.pop()
+
 
 class KeyPool:
     """
@@ -109,7 +118,8 @@ class KeyPool:
     · 429가 난 키는 잠시 쉬게 하고 다른 키로 넘어갑니다.
     """
 
-    def __init__(self, keys: list[str], rpm: int | None = None) -> None:
+    def __init__(self, keys: list[str], rpm: int | None = None,
+                 total_rpm: int | None = None, scope: str | None = None) -> None:
         unique: list[str] = []
         for key in keys:
             key = (key or "").strip()
@@ -119,7 +129,14 @@ class KeyPool:
             raise LLMError("API 키가 비어 있습니다.")
 
         rpm = rpm or config.LLM_RPM
+        scope = (scope or config.LLM_RPM_SCOPE).lower()
         self.keys = unique
+        self.scope = scope
+
+        # 계정 단위 한도(기본 가정). 키를 늘려도 총량이 안 늘어난다고 보고 막습니다.
+        # scope="key" 로 두면 이 상한을 키 개수만큼 곱해 사실상 해제합니다.
+        base_total = total_rpm or config.LLM_RPM_TOTAL
+        self._total = RateLimiter(base_total * len(unique) if scope == "key" else base_total)
         self._limiters = {key: RateLimiter(rpm) for key in unique}
         self._cooldown: dict[str, float] = {key: 0.0 for key in unique}
         self._dead: set[str] = set()
@@ -156,6 +173,11 @@ class KeyPool:
                 order = alive[offset:] + alive[:offset]
                 self._cursor += 1
 
+            # 먼저 계정 전체 한도를 확인합니다. 여기서 막히면 어떤 키를 써도 소용없습니다.
+            if not self._total.try_acquire():
+                time.sleep(max(0.1, min(self._total.wait_time(), 30.0)))
+                continue
+
             for key in order:
                 if self._cooldown.get(key, 0.0) > now:
                     waits.append(self._cooldown[key] - now)
@@ -164,6 +186,8 @@ class KeyPool:
                     return key
                 waits.append(self._limiters[key].wait_time())
 
+            # 계정 슬롯은 썼는데 쓸 키가 없으면 돌려놓고 기다립니다.
+            self._total.refund()
             time.sleep(max(0.1, min(min(waits) if waits else 1.0, 30.0)))
 
 
@@ -191,6 +215,12 @@ def format_data_for_llm(dialogue_log: list[dict], chat_log: list[dict],
                             if speakers["count"] >= 2 else ""))
         if hints.get("arrival_count"):
             lines.append(f"- '누구?/왔네/ㅎㅇ' 류의 등장 반응 채팅: {hints['arrival_count']}건")
+        for candidate in hints.get("title_candidates") or []:
+            if candidate.get("kind") == "복붙밈":
+                lines.append(f"- 시청자 {candidate['authors']}명이 똑같이 친 말: "
+                             f"\"{candidate['text']}\"  ← 이 장면의 별명일 가능성 높음")
+            else:
+                lines.append(f"- 구간에서 가장 내용 있는 채팅: \"{candidate['text']}\"")
         for trigger in hints.get("verbal") or []:
             lines.append(f"- [{trigger['time']}] {trigger['label']} 로 보이는 발언: "
                          f"\"{trigger['quote']}\"")
@@ -352,6 +382,15 @@ def _read_choice(data: dict) -> tuple[str, str]:
     return text, str(choice.get("finish_reason") or "")
 
 
+def _title_source(title: str, hints: dict | None) -> str:
+    """제목이 시청자 채팅에서 온 것인지 표시합니다. (UI에서 뱃지로 보여줌)"""
+    from modules.utils import similarity
+    for candidate in (hints or {}).get("title_candidates") or []:
+        if similarity(title, candidate.get("text", "")) >= 0.55:
+            return "chat"
+    return "ai"
+
+
 def sanitize_chapter(parsed: dict, peak: dict | None, hints: dict | None = None) -> dict | None:
     """
     LLM 출력값을 검증/교정합니다.
@@ -386,6 +425,7 @@ def sanitize_chapter(parsed: dict, peak: dict | None, hints: dict | None = None)
         "type": normalize_type(parsed.get("type")),
         "confidence": round(max(0.0, min(1.0, confidence)), 2),
         "chat_volume": int(peak.get("chat_volume", 0)) if peak else 0,
+        "source": _title_source(title, hints),
     }
 
 

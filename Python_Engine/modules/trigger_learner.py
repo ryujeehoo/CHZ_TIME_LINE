@@ -44,6 +44,10 @@ _STOPWORDS = {
     "게임", "노래", "이야", "여기", "저기", "거기", "다시", "한번", "처음", "마지막",
     "사람", "생각", "이제", "아직", "벌써", "빨리", "천천", "조금", "많이", "정말",
     "웃겨", "웃김", "귀여", "잘한", "못한", "화면", "소리", "목소", "얼굴", "표정",
+    # 등장 반응에 붙어 나오는 서술어 (이름으로 오인하기 쉬움)
+    "왔다", "왔네", "왔어", "온다", "왔음", "오셨", "들어", "나감", "나갔", "간다",
+    "했다", "하네", "한다", "했음", "된다", "됐다", "같다", "보다", "본다", "있다",
+    "없다", "이다", "인듯", "하는", "하고", "해서", "그때", "지금", "다들", "모두",
 }
 
 
@@ -99,7 +103,9 @@ def discover_names(chat_log: list[dict],
         if total < min_total:
             continue
         buckets = per_minute[token]
-        if len(buckets) < min_minutes:
+        # 여러 분에 걸쳐 불리면 확실하지만, 등장 순간에는 딱 한 분에 몰립니다.
+        # 그 경우엔 '충분히 많이' 불렸을 때만 인정합니다.
+        if len(buckets) < min_minutes and total < min_total * 2:
             continue
 
         peak_minute, peak_count = max(buckets.items(), key=lambda kv: kv[1])
@@ -239,3 +245,98 @@ def summarize_speakers(dialogue: list[dict]) -> dict:
         "speakers": unique,
         "first_seen": first_seen,
     }
+
+# ==================================================================== 3) 채팅발 제목 후보
+#
+# 시청자가 만든 표현이 제일 정확할 때가 많습니다.
+# 특히 채팅이 한 문장으로 수렴할 때(여러 사람이 같은 말을 도배할 때)
+# 그게 사실상 그 장면의 공식 명칭입니다. "복붙 밈"을 찾아냅니다.
+
+# 제목이 될 수 없는 순수 리액션들
+_GENERIC_RE = re.compile(
+    r"^(?:[ㅋㅎㅠㅜㄷㅗㅇㅁㄱㄴㄹ~!?.,\s]|"
+    r"ㅇㅈ|ㄹㅈㄷ|ㄱㄱ|ㅅㄱ|ㅂㅂ|ㅎㅇ|ㄷㄷ|"
+    r"오|어|와|헐|굿|짱|응|음|네|아|음슴|ㅁㅊ|미친|대박|레전드|인정|맞말|"
+    r"ㅋ+|ㅎ+|ㅠ+|ㅜ+|\?+|!+)*$"
+)
+# 채팅에 흔한 꼬리 반복(ㅋㅋㅋㅋㅋ, !!!!, ~~~)을 줄여 같은 말로 묶기 위한 정리
+_TAIL_REPEAT = re.compile(r"([ㅋㅎㅠㅜ!?~.])\1{1,}")
+_EMOJI_TAG = re.compile(r"\{:[^}]+:\}")          # 치지직 구독 이모티콘 표기
+
+
+# 문장 끝의 감정 장식(ㅋㅋㅋ, !!!, ~~, ...)은 통째로 떼어냅니다.
+# 이게 남아 있으면 "왔네ㅋ" 와 "왔네!" 가 서로 다른 말로 갈라져 묶이지 않습니다.
+_TAIL_DECOR = re.compile(r"[ㅋㅎㅠㅜㄷ!?~.\s]+$")
+
+
+def _normalize_message(text: str) -> str:
+    text = _EMOJI_TAG.sub(" ", text or "")
+    text = _TAIL_REPEAT.sub(r"\1", text)
+    text = _TAIL_DECOR.sub("", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def extract_title_candidates(chat_window: list[dict],
+                             min_authors: int = 3,
+                             top_n: int = 4) -> list[dict]:
+    """
+    구간 채팅에서 '제목으로 쓸 만한 시청자 표현'을 골라냅니다.
+
+    핵심 신호는 **서로 다른 사람이 같은 말을 반복했는가** 입니다.
+    한 명이 도배한 건 의미 없지만, 열 명이 같은 말을 쳤다면
+    그건 시청자들이 그 장면에 붙인 이름입니다.
+
+    반환: [{"text", "authors", "count", "score", "kind"}]
+    """
+    if not chat_window:
+        return []
+
+    groups: dict[str, dict] = {}
+    for chat in chat_window:
+        raw = (chat.get("content") or "").strip()
+        norm = _normalize_message(raw)
+        if not (4 <= len(norm) <= 40):
+            continue
+        if _GENERIC_RE.match(norm):
+            continue                       # 순수 리액션은 제목이 될 수 없음
+        key = norm.lower()
+        bucket = groups.setdefault(key, {"text": norm, "authors": set(), "count": 0})
+        bucket["authors"].add(chat.get("author", "?"))
+        bucket["count"] += 1
+
+    candidates: list[dict] = []
+    for bucket in groups.values():
+        authors = len(bucket["authors"])
+        if authors < min_authors:
+            continue
+        length = len(bucket["text"])
+        # 8~24자가 챕터 제목으로 가장 읽기 좋습니다.
+        length_bonus = 1.0 if 8 <= length <= 24 else 0.6
+        candidates.append({
+            "text": bucket["text"],
+            "authors": authors,
+            "count": bucket["count"],
+            "score": round(authors * length_bonus, 2),
+            "kind": "복붙밈",            # 여러 사람이 같은 말을 침
+        })
+
+    candidates.sort(key=lambda c: c["score"], reverse=True)
+
+    # 도배 밈이 없으면, 그 구간에서 가장 '내용 있는' 한 줄을 낮은 점수로 제안합니다.
+    if not candidates:
+        best = None
+        for chat in chat_window:
+            norm = _normalize_message(chat.get("content") or "")
+            if not (8 <= len(norm) <= 32) or _GENERIC_RE.match(norm):
+                continue
+            # 조사·서술어가 있는 '문장다운' 것을 선호
+            score = len(norm) * (1.3 if re.search(r"(했|한다|하네|인데|같|왜|어떻)", norm) else 1.0)
+            if best is None or score > best[0]:
+                best = (score, norm)
+        if best:
+            candidates.append({
+                "text": best[1], "authors": 1, "count": 1,
+                "score": 1.0, "kind": "단발",
+            })
+
+    return candidates[:top_n]
