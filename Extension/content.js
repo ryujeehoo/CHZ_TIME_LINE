@@ -497,11 +497,26 @@
       return;
     }
 
+    // 검색 중에는 섹션 헤더를 넣지 않습니다. (결과가 끊겨 보여 오히려 헷갈립니다)
+    const sections = state.filtered ? [] : (state.result?.sections || []);
+    let nextSection = 0;
+
     list.innerHTML = items.map((item, index) => {
       const meta = typeOf(item.type);
       const confidence = Math.round((item.confidence ?? 0.7) * 100);
-      return `
-        <li class="ti" data-index="${index}" data-sec="${hmsToSec(item.time)}" tabindex="0">
+      const atSec = hmsToSec(item.time);
+
+      // 이 항목 앞에 시작되는 섹션이 있으면 헤더를 먼저 끼워 넣습니다.
+      let header = '';
+      while (nextSection < sections.length && sections[nextSection].start_sec <= atSec) {
+        const group = sections[nextSection++];
+        header += `<li class="ti-section"><span>${escapeHtml(group.title)}</span>${
+          group.note ? `<em>${escapeHtml(group.note)}</em>` : ''
+        }</li>`;
+      }
+
+      return header + `
+        <li class="ti${item.level === 1 ? ' sub' : ''}" data-index="${index}" data-sec="${atSec}" tabindex="0">
           <span class="badge">${escapeHtml(item.time)}</span>
           <span class="ti-body">
             <span class="ti-title">${escapeHtml(item.title)}</span>
@@ -733,11 +748,26 @@
 
   // ================================================================ 내보내기
   function toChapterText() {
-    const lines = (state.timeline || []).map((item) => `${item.time} ${item.title}`);
+    // 사람이 쓰는 표기를 그대로 따릅니다. 【 섹션 】 / 본 항목 / '- ' 서브 항목
+    const groups = [...(state.result?.sections || [])]
+      .sort((a, b) => a.start_sec - b.start_sec);
+    let nextGroup = 0;
+    const lines = [];
+
+    for (const item of state.timeline || []) {
+      while (nextGroup < groups.length
+             && groups[nextGroup].start_sec <= hmsToSec(item.time)) {
+        const group = groups[nextGroup++];
+        lines.push('');
+        lines.push(`【 ${group.title} 】${group.note ? ' ' + group.note : ''}`);
+      }
+      lines.push(`${item.level === 1 ? '- ' : ''}${item.time} ${item.title}`);
+    }
+
     const header = state.result?.vod_title
       ? `# ${state.result.vod_title}\n# ${location.href}\n\n`
       : '';
-    return header + lines.join('\n');
+    return (header + lines.join('\n').trim()).trim() + '\n';
   }
 
   async function copyAll() {

@@ -62,6 +62,54 @@ def crop_audio(input_file: str, start_sec: int, duration_sec: int, output_file: 
     return output_file
 
 
+# ==================================================================== 환각 필터
+def collapse_hallucinated_repeats(dialogue: list[dict], max_repeat: int = 2) -> list[dict]:
+    """
+    무음/브금 구간에서 Whisper가 만들어내는 '같은 문장 무한 반복'을 접습니다.
+
+    Whisper 계열의 알려진 실패 방식입니다. 말이 없는 구간에 넣으면
+    "감사합니다", "시청해주셔서 감사합니다" 같은 문장을 수십 번 반복해서 뱉습니다.
+    (실측: 무음 3분 구간에서 동일 문장 60줄이 그대로 LLM 프롬프트로 넘어갔습니다)
+
+    걸러내지 않으면 두 가지가 망가집니다.
+      · 토큰만 잡아먹고 LLM이 없는 사건을 있다고 착각합니다.
+      · 화자 수 집계가 부풀어 '합방'으로 오판됩니다.
+
+    연속으로 같은 문장이 max_repeat 를 넘으면 뒤쪽을 버리고 횟수만 남깁니다.
+    """
+    if not dialogue:
+        return []
+
+    kept: list[dict] = []
+    run_text: str | None = None
+    run_len = 0
+    dropped = 0
+
+    for line in dialogue:
+        text = (line.get("text") or "").strip()
+        if text == run_text:
+            run_len += 1
+        else:
+            # 직전 묶음이 잘렸다면 몇 번 반복됐는지 표시해 둡니다.
+            if run_len > max_repeat and kept:
+                kept[-1] = dict(kept[-1])
+                kept[-1]["text"] = f"{kept[-1]['text']} (같은 말 {run_len}회 반복)"
+            run_text, run_len = text, 1
+
+        if run_len <= max_repeat:
+            kept.append(line)
+        else:
+            dropped += 1
+
+    if run_len > max_repeat and kept:
+        kept[-1] = dict(kept[-1])
+        kept[-1]["text"] = f"{kept[-1]['text']} (같은 말 {run_len}회 반복)"
+
+    if dropped:
+        print(f"[stt] 무음 환각으로 보이는 반복 {dropped}줄 제거")
+    return kept
+
+
 # ==================================================================== WhisperX
 class WhisperXEngine:
     """
@@ -214,7 +262,7 @@ class WhisperXEngine:
             })
 
         self._free_memory()
-        return dialogue
+        return collapse_hallucinated_repeats(dialogue)
 
     def _transcribe_with_oom_guard(self, audio):
         """VRAM이 터지면 batch_size를 절반씩 줄이며 재시도합니다."""

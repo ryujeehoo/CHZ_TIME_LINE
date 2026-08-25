@@ -19,6 +19,7 @@ try:
 except Exception:
     pass
 
+import config
 from modules.chat_crawler import _merge_adjacent, _parse_chat_item, analyze_chat_peaks, slice_chat_around
 from modules.llm_prompt import KeyPool, RateLimiter, sanitize_chapter
 from modules.trigger_learner import (
@@ -545,6 +546,208 @@ def test_generate_titles_passes_keypool_not_executor():
         f"API 키 자리에 {type(captured['api_key']).__name__} 가 넘어갔습니다 "
         "— 변수 섀도잉이 되살아났습니다"
     )
+
+
+
+# ==================================================================== 극한 상황 방어
+def test_chat_crawl_escapes_persistent_429():
+    """회귀: 429만 계속 오는 서버에서 취소 없이도 루프가 끝나야 한다."""
+    import json as _json
+    import requests as _rq
+    from modules import chat_crawler as cc
+
+    class Always429:
+        headers = {}
+        def __init__(self): self.calls = 0
+        def get(self, url, params=None, timeout=None):
+            self.calls += 1
+            r = _rq.Response(); r.status_code = 429; r._content = b"{}"
+            return r
+
+    sess = Always429()
+    orig_session, orig_sleep = cc.create_session, cc.time.sleep
+    cc.create_session, cc.time.sleep = (lambda: sess), (lambda _s: None)
+    try:
+        cc.fetch_chzzk_chat("1", 600)          # should_cancel 없이 호출
+    finally:
+        cc.create_session, cc.time.sleep = orig_session, orig_sleep
+    assert sess.calls < 50, f"429에서 빠져나오지 못함 ({sess.calls}회 요청)"
+
+    # 커서가 안 늘어나는 악성 응답도 즉시 끝나야 한다
+    class StuckCursor:
+        headers = {}
+        def __init__(self): self.calls = 0
+        def get(self, url, params=None, timeout=None):
+            r = _rq.Response(); r.status_code = 200
+            self.calls += 1
+            r._content = _json.dumps(
+                {"content": {"videoChats": [], "nextPlayerMessageTime": 0}}).encode()
+            return r
+
+    sess2 = StuckCursor()
+    cc.create_session, cc.time.sleep = (lambda: sess2), (lambda _s: None)
+    try:
+        cc.fetch_chzzk_chat("1", 600)
+    finally:
+        cc.create_session, cc.time.sleep = orig_session, orig_sleep
+    assert sess2.calls < 10, f"커서 고정 응답에서 무한루프 ({sess2.calls}회)"
+
+
+def test_parse_chat_item_truncates_spam():
+    """1000자 도배가 그대로 통과하면 프롬프트가 터진다."""
+    spam = "ㅋ" * 1000
+    parsed = _parse_chat_item({"playerMessageTime": 0, "content": spam,
+                               "nickname": "도배범"})
+    assert parsed is not None
+    assert len(parsed["content"]) <= config.CHAT_MAX_MESSAGE_LEN + 1,         f"도배가 안 잘림: {len(parsed['content'])}자"
+    # 정상 채팅은 건드리면 안 된다
+    ok = _parse_chat_item({"playerMessageTime": 0, "content": "오 왔네",
+                           "nickname": "시청자"})
+    assert ok["content"] == "오 왔네"
+
+
+def test_slice_chat_caps_total_chars():
+    """건수만 제한하면 긴 메시지가 섞였을 때 컨텍스트가 폭발한다."""
+    spam = "가" * 500
+    chat = [{"offset_ms": i * 1000, "sec": i, "minute": 0, "time": "",
+             "author": f"u{i}", "content": spam} for i in range(300)]
+    sliced = slice_chat_around(chat, 0, 300)
+    total = sum(len(c["content"]) for c in sliced)
+    assert total <= config.CHAT_SLICE_MAX_CHARS + 500, f"총 {total:,}자나 넘어감"
+    assert sliced, "전부 잘려나가면 안 된다"
+
+
+def test_collapse_hallucinated_repeats():
+    """무음 구간에서 Whisper가 뱉는 동일 문장 반복을 접는다."""
+    from modules.stt_engine import collapse_hallucinated_repeats
+
+    halluc = [{"time_sec": i * 3, "time": "", "speaker": "S", "text": "감사합니다"}
+              for i in range(60)]
+    out = collapse_hallucinated_repeats(halluc)
+    assert len(out) <= 3, f"환각 반복이 안 접힘: {len(out)}줄"
+    assert "60회" in out[-1]["text"], "반복 횟수 표시가 없음"
+
+    # 정상 대화는 그대로 둬야 한다
+    normal = [{"time_sec": i, "time": "", "speaker": "S", "text": t}
+              for i, t in enumerate(["어 왔어", "누구야", "어 왔어", "ㅋㅋㅋ"])]
+    assert len(collapse_hallucinated_repeats(normal)) == 4
+    # 두 번 반복은 자연스러운 말이므로 살린다
+    twice = [{"time_sec": i, "time": "", "speaker": "S", "text": "아니야"}
+             for i in range(2)]
+    assert len(collapse_hallucinated_repeats(twice)) == 2
+    assert collapse_hallucinated_repeats([]) == []
+
+
+
+# ==================================================================== 2단 구조
+def test_attach_subitems_matches_human_nesting():
+    """
+    정답 데이터의 서브 항목 20개를 휴리스틱이 재현해야 한다.
+    (부모는 전부 '손님 등장'이었고, 시간차 최대 11분·자식 최대 4개였다)
+    """
+    import re
+    from modules.timeline_group import attach_subitems
+
+    fixture = (Path(__file__).resolve().parent
+               / "fixtures" / "gt_14833297_계춘회_4주년.txt")
+    if not fixture.exists():
+        return
+
+    pattern = re.compile(r"^(-\s*)?((?:\d+:)?\d{1,2}:\d{2})\s+(.*)$")
+    truth = []
+    for line in fixture.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("【"):
+            continue
+        match = pattern.match(line)
+        if not match:
+            continue
+        truth.append({"time_sec": hms_to_sec(match.group(2)),
+                      "title": match.group(3).strip(),
+                      "human_sub": bool(match.group(1))})
+
+    # 사람이 부모로 삼은 '손님 등장' 항목들
+    parents = {"1:49:52", "2:01:40", "2:07:00", "2:20:30", "2:27:55", "2:44:05",
+               "2:54:40", "3:03:15", "3:10:30", "3:23:25", "3:58:10", "4:17:17"}
+    parent_secs = {hms_to_sec(p) for p in parents}
+    for item in truth:
+        item["type"] = "join" if item["time_sec"] in parent_secs else "highlight"
+
+    out = attach_subitems([dict(i) for i in truth])
+    by_sec = {i["time_sec"]: i for i in out}
+
+    tp = sum(1 for i in truth if i["human_sub"] and by_sec[i["time_sec"]]["level"] == 1)
+    fn = sum(1 for i in truth if i["human_sub"] and by_sec[i["time_sec"]]["level"] == 0)
+    fp = sum(1 for i in truth if not i["human_sub"] and by_sec[i["time_sec"]]["level"] == 1)
+
+    assert fn == 0, f"사람이 묶은 걸 {fn}개 놓침"
+    assert tp == 20, f"서브 항목 {tp}개만 재현 (20개여야 함)"
+    assert fp <= 3, f"과잉 묶음 {fp}개 — 창이 너무 넓다"
+
+
+def test_attach_subitems_guards():
+    from modules.timeline_group import attach_subitems, SUB_MAX_CHILDREN
+
+    # 손님이 없으면 전부 평평해야 한다
+    flat = [{"time_sec": i * 60, "type": "funny", "title": f"t{i}"} for i in range(6)]
+    assert all(i["level"] == 0 for i in attach_subitems(flat))
+
+    # 자식 개수 상한
+    many = [{"time_sec": 0, "type": "join", "title": "니니아"}]
+    many += [{"time_sec": 60 * i, "type": "funny", "title": f"t{i}"} for i in range(1, 9)]
+    out = attach_subitems(many)
+    assert sum(1 for i in out if i["level"] == 1) == SUB_MAX_CHILDREN
+
+    # 너무 멀면 안 묶는다
+    far = [{"time_sec": 0, "type": "join", "title": "카린"},
+           {"time_sec": 60 * 60, "type": "funny", "title": "한참 뒤"}]
+    assert attach_subitems(far)[1]["level"] == 0
+    assert attach_subitems([]) == []
+
+
+def test_sections_reject_hallucinated_times():
+    """LLM이 목록에 없는 시각을 주면 실제 항목으로 스냅해야 한다."""
+    from modules.timeline_group import _sanitize_sections
+
+    items = [{"time_sec": s} for s in (0, 600, 1800, 3600, 5400, 7200)]
+
+    # 목록에 없는 시각(0:31:07)은 가장 가까운 실제 항목(0:30:00)으로 붙어야 한다
+    out = _sanitize_sections(
+        [{"start": "0:31:07", "title": "래프트", "note": "w. 유봄냥"}], items)
+    assert out, "환각 시각이라고 통째로 버리면 안 된다"
+    assert out[0]["start_sec"] == 1800, f"스냅 실패: {out[0]['start_sec']}"
+    assert out[0]["note"] == "w. 유봄냥"
+
+    # 끝자락으로 스냅돼 덮는 항목이 얼마 없으면 섹션으로 치지 않는다
+    assert _sanitize_sections([{"start": "99:99:99", "title": "래프트"}], items) == []
+
+    # 제목이 비었거나 지나치게 길면 버린다
+    assert _sanitize_sections([{"start": "0:10:00", "title": ""}], items) == []
+    assert _sanitize_sections([{"start": "0:10:00", "title": "가" * 40}], items) == []
+    # 서로 너무 가까운 섹션은 하나만 남는다
+    close = _sanitize_sections(
+        [{"start": "0:00:00", "title": "가"}, {"start": "0:10:00", "title": "나"}], items)
+    assert len(close) == 1
+
+
+def test_render_timeline_uses_human_notation():
+    from modules.timeline_group import render_timeline
+
+    timeline = [
+        {"time_sec": 100, "time": "0:01:40", "title": "니니아", "type": "join", "level": 0},
+        {"time_sec": 300, "time": "0:05:00", "title": "니아야 내일 볼까?",
+         "type": "funny", "level": 1},
+        {"time_sec": 900, "time": "0:15:00", "title": "고래다!", "type": "highlight",
+         "level": 0},
+    ]
+    sections = [{"start_sec": 900, "start": "0:15:00", "title": "래프트",
+                 "note": "w. 유봄냥"}]
+    text = render_timeline(timeline, sections)
+    assert "【 래프트 】 w. 유봄냥" in text
+    assert "- 0:05:00 니아야 내일 볼까?" in text
+    assert "0:01:40 니니아" in text
+    # 섹션 헤더는 해당 항목 앞에 와야 한다
+    assert text.index("래프트") < text.index("고래다!")
 
 
 def main() -> int:

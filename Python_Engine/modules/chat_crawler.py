@@ -53,12 +53,20 @@ def fetch_chzzk_chat(video_no: str,
     seen: set[tuple] = set()
     cursor = 0
     pages = 0
+    attempts = 0
     consecutive_errors = 0
 
-    while pages < config.CHAT_MAX_PAGES:
+    # ⚠️ pages 는 '성공한 페이지'만 세므로 재시도 경로에서는 늘지 않습니다.
+    #    그것만 종료 조건으로 두면 서버가 429/오류를 계속 뱉을 때 영원히 돕니다.
+    #    (실측: 429를 계속 주는 서버에 붙이면 취소 버튼 없이는 못 빠져나왔습니다)
+    #    그래서 '시도 횟수' 상한을 따로 둬서 어떤 경우에도 루프가 끝나게 합니다.
+    max_attempts = config.CHAT_MAX_PAGES + config.CHAT_MAX_RETRY * 20
+
+    while pages < config.CHAT_MAX_PAGES and attempts < max_attempts:
         if should_cancel():
             break
 
+        attempts += 1
         params = {"playerMessageTime": cursor}
         try:
             response = session.get(url, params=params, timeout=10)
@@ -70,8 +78,13 @@ def fetch_chzzk_chat(video_no: str,
             time.sleep(1.5 * consecutive_errors)
             continue
 
-        if response.status_code == 429:      # 과도한 요청 -> 잠시 쉬고 재시도
-            time.sleep(3.0)
+        if response.status_code == 429:      # 과도한 요청 -> 물러섰다 재시도
+            consecutive_errors += 1
+            if consecutive_errors >= config.CHAT_MAX_RETRY * 3:
+                print(f"[chat] 429가 {consecutive_errors}회 연속 - 수집 중단 "
+                      f"(치지직이 요청을 계속 거부합니다. 잠시 후 다시 시도해 주세요)")
+                break
+            time.sleep(min(3.0 * consecutive_errors, 30.0))
             continue
         if response.status_code != 200:
             print(f"[chat] 응답 코드 {response.status_code} - 수집 종료")
@@ -150,6 +163,12 @@ def _parse_chat_item(raw: dict) -> dict | None:
         if isinstance(profile, dict):
             nickname = profile.get("nickname")
 
+    # 도배 방어: 지나치게 긴 메시지는 앞부분만 남깁니다.
+    # 정상 채팅은 몇 글자라 잘릴 일이 없고, 1000자 도배만 걸립니다.
+    message = message.strip()
+    if len(message) > config.CHAT_MAX_MESSAGE_LEN:
+        message = message[: config.CHAT_MAX_MESSAGE_LEN] + "…"
+
     offset_sec = offset_ms // 1000
     return {
         "offset_ms": offset_ms,
@@ -157,7 +176,7 @@ def _parse_chat_item(raw: dict) -> dict | None:
         "minute": offset_sec // 60,
         "time": sec_to_hms(offset_sec),
         "author": nickname or "익명",
-        "content": message.strip(),
+        "content": message,
     }
 
 
@@ -337,7 +356,18 @@ def slice_chat_around(chat_log: list[dict], start_sec: int, end_sec: int,
     너무 많으면 균등 샘플링해서 흐름은 유지하되 토큰만 줄입니다.
     """
     window = [c for c in chat_log if start_sec <= c["sec"] <= end_sec]
-    if len(window) <= limit:
-        return window
-    step = len(window) / limit
-    return [window[int(i * step)] for i in range(limit)]
+    if len(window) > limit:
+        step = len(window) / limit
+        window = [window[int(i * step)] for i in range(limit)]
+
+    # 건수만 제한하면 긴 메시지가 섞였을 때 프롬프트가 터집니다.
+    # 총 글자수 예산을 넘으면 거기서 끊습니다. (실측: 220건 × 1000자 = 13만 자)
+    budget = config.CHAT_SLICE_MAX_CHARS
+    used = 0
+    trimmed: list[dict] = []
+    for item in window:
+        used += len(item.get("content", "")) + 20   # 시각·닉네임 오버헤드 감안
+        if used > budget:
+            break
+        trimmed.append(item)
+    return trimmed

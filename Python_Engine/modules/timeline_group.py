@@ -1,0 +1,210 @@
+"""
+timeline_group.py - 평평한 타임라인을 사람이 쓰는 2단 구조로 묶습니다.
+
+정답 데이터(113건)에서 관찰한 구조는 두 층입니다.
+
+  【 친구들에게 디코/전화 】          ← 섹션: 방송이 한 활동에 몰두한 긴 구간
+  1:49:52 해블린, 연리 / ㅠㅠㅠㅠ
+  - 1:55:30 망내, 테리 너무 날먹해!   ← 서브: 그 손님과 노는 동안의 잔사건
+  2:01:40 유세라
+
+서브 항목 규칙 (실측)
+  · 부모 10개가 전부 '손님 등장' 항목이었습니다. 예외 없음.
+  · 부모당 자식 최대 4개, 시간차 최대 11분(중앙값 6분).
+  · 니니아(2:27:55) 뒤 13분 지점 항목은 사람이 서브로 안 묶었습니다.
+    → 12분을 경계로 두면 실제 판단과 거의 일치합니다.
+
+섹션은 '이 구간에 방송이 뭘 하고 있었나'라는 의미 판단이라 LLM 한 번을 더 씁니다.
+실패하면 섹션 없이 평평하게 나갑니다. (틀린 섹션 제목보다 없는 편이 낫습니다)
+"""
+from __future__ import annotations
+
+import json
+
+import config
+from modules.title_style import polish
+from modules.utils import hms_to_sec, sec_to_hms
+
+# 실측 기반 상수
+SUB_MAX_GAP_SEC = 12 * 60      # 부모-자식 최대 시간차
+SUB_MAX_CHILDREN = 4           # 부모당 자식 최대 개수
+SECTION_MIN_ITEMS = 4          # 이보다 적은 묶음은 섹션으로 안 침
+SECTION_MIN_SPAN_SEC = 20 * 60
+
+
+# ==================================================================== 서브 항목
+def attach_subitems(timeline: list[dict]) -> list[dict]:
+    """
+    손님 등장(join) 항목 뒤에 붙는 잔사건들을 그 항목의 자식으로 표시합니다.
+
+    항목을 지우거나 순서를 바꾸지 않습니다. level / parent_sec 만 붙입니다.
+      level 0 = 본 항목, level 1 = 서브 항목
+    """
+    ordered = sorted(timeline, key=lambda x: x.get("time_sec", 0))
+    parent: dict | None = None
+    children = 0
+
+    for item in ordered:
+        item["level"] = 0
+        item.pop("parent_sec", None)
+
+        if item.get("type") == "join":
+            parent, children = item, 0        # 손님이 오면 새 묶음이 열립니다
+            continue
+
+        if parent is None or children >= SUB_MAX_CHILDREN:
+            continue
+
+        gap = item.get("time_sec", 0) - parent.get("time_sec", 0)
+        if 0 < gap <= SUB_MAX_GAP_SEC:
+            item["level"] = 1
+            item["parent_sec"] = parent.get("time_sec", 0)
+            children += 1
+        else:
+            parent = None                     # 너무 멀어지면 묶음을 닫습니다
+
+    return ordered
+
+
+# ==================================================================== 섹션
+SECTION_PROMPT = """너는 방송 타임라인을 정리하는 시청자야.
+아래는 방송 하나의 타임라인 전체야. 크게 몇 덩어리로 나뉘는지 보고 구간 제목을 붙여.
+
+[규칙]
+· 방송이 '한 가지 활동'에 오래 몰두한 구간만 묶어. 보통 2~4개야.
+· 20분도 안 되는 짧은 구간은 묶지 마.
+· 제목은 짧게. 【 】 안에 들어갈 말이야.
+  예: 친구들에게 디코/전화 · 래프트 · 다양한 동작 프리셋 알아보기
+· 필요하면 note 에 짧은 덧말을 달아도 돼. (예: "※후방주의", "w. 유봄냥, 해블린")
+· 전부 다 묶을 필요 없어. 어디에도 안 속하는 항목은 그냥 두면 돼.
+· start 는 반드시 아래 목록에 실제로 있는 시각이어야 해.
+· '하이라이트 모음', '재밌는 구간' 같은 뭉뚱그린 제목은 쓰지 마.
+  뭘 하고 있었는지가 안 보이면 차라리 묶지 마.
+
+[출력 형식]
+JSON 하나만. 코드펜스도 설명도 붙이지 마.
+{"sections":[{"start":"1:49:52","title":"친구들에게 디코/전화","note":""},
+{"start":"4:39:10","title":"래프트","note":"w. 유봄냥, 해블린, 연리"}]}"""
+
+
+def build_sections(timeline: list[dict], api_key, provider: str = "nvidia",
+                   model: str | None = None) -> list[dict]:
+    """
+    완성된 타임라인을 한 번 훑어 섹션 경계를 뽑습니다. LLM 호출 1회.
+    실패하면 빈 목록을 돌려주고, 호출부는 섹션 없이 진행합니다.
+    """
+    from modules import llm_prompt          # 순환 import 방지
+
+    items = [i for i in timeline if i.get("level", 0) == 0]
+    if len(items) < SECTION_MIN_ITEMS * 2:
+        return []
+
+    listing = "\n".join(f"{i.get('time') or sec_to_hms(i['time_sec'])} {i.get('title','')}"
+                        for i in items)
+    provider_cfg = config.provider_config(provider)
+    pool = (api_key if isinstance(api_key, llm_prompt.KeyPool)
+            else llm_prompt.KeyPool(llm_prompt._as_key_list(api_key)))
+
+    payload = {
+        "model": model or provider_cfg["model"],
+        "messages": [
+            {"role": "system", "content": SECTION_PROMPT},
+            {"role": "user", "content": listing},
+        ],
+        "temperature": 0.3,
+        "max_tokens": config.LLM_MAX_TOKENS,
+        "stream": False,
+    }
+
+    try:
+        data = llm_prompt._post_with_retry(provider_cfg["url"], pool, payload)
+        text, _ = llm_prompt._read_choice(data)
+        parsed = json.loads(json.dumps(_extract(text)))  # 형태 고정
+    except Exception as exc:
+        print(f"[section] 섹션 생성 실패(무시하고 진행): {exc}")
+        return []
+
+    return _sanitize_sections(parsed, items)
+
+
+def _extract(text: str) -> list:
+    from modules.utils import extract_json_object
+    parsed = extract_json_object(text or "")
+    if isinstance(parsed, dict):
+        return parsed.get("sections") or []
+    return parsed if isinstance(parsed, list) else []
+
+
+def _sanitize_sections(raw: list, items: list[dict]) -> list[dict]:
+    """LLM이 준 섹션을 검증합니다. 실제 존재하는 시각으로 스냅하고 겹침을 제거합니다."""
+    if not isinstance(raw, list):
+        return []
+
+    valid_secs = [i["time_sec"] for i in items]
+    if not valid_secs:
+        return []
+
+    out: list[dict] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        title = polish(str(entry.get("title") or ""))
+        if not title or len(title) > 30:
+            continue
+
+        start = hms_to_sec(entry.get("start"))
+        # 목록에 없는 시각이면 가장 가까운 실제 항목으로 붙입니다 (환각 방어)
+        start = min(valid_secs, key=lambda s: abs(s - start))
+
+        note = str(entry.get("note") or "").strip()[:40]
+        out.append({"start_sec": start, "start": sec_to_hms(start),
+                    "title": title, "note": note})
+
+    out.sort(key=lambda s: s["start_sec"])
+
+    # 겹치거나 너무 짧은 섹션 제거
+    cleaned: list[dict] = []
+    for section in out:
+        if cleaned and section["start_sec"] - cleaned[-1]["start_sec"] < SECTION_MIN_SPAN_SEC:
+            continue
+        covered = sum(1 for i in items if i["time_sec"] >= section["start_sec"])
+        if covered < SECTION_MIN_ITEMS:
+            continue
+        cleaned.append(section)
+
+    return cleaned
+
+
+# ==================================================================== 렌더링
+def render_timeline(timeline: list[dict], sections: list[dict] | None = None,
+                    with_icons: bool = False) -> str:
+    """
+    유튜브 댓글에 그대로 붙여넣을 수 있는 형태로 만듭니다.
+    정답 데이터의 표기 관습(【 】 섹션, '- ' 서브)을 그대로 따릅니다.
+    """
+    from modules.utils import TYPE_META
+
+    sections = sorted(sections or [], key=lambda s: s["start_sec"])
+    ordered = sorted(timeline, key=lambda x: x.get("time_sec", 0))
+    lines: list[str] = []
+    next_section = 0
+
+    for item in ordered:
+        sec = item.get("time_sec", 0)
+        while next_section < len(sections) and sections[next_section]["start_sec"] <= sec:
+            section = sections[next_section]
+            header = f"【 {section['title']} 】"
+            if section.get("note"):
+                header += f" {section['note']}"
+            lines.append("")
+            lines.append(header)
+            next_section += 1
+
+        stamp = item.get("time") or sec_to_hms(sec)
+        title = item.get("title", "")
+        if with_icons:
+            title = f"{TYPE_META.get(item.get('type', ''), {}).get('icon', '')} {title}".strip()
+        prefix = "- " if item.get("level") == 1 else ""
+        lines.append(f"{prefix}{stamp} {title}")
+
+    return "\n".join(lines).strip()

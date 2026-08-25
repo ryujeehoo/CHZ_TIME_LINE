@@ -91,6 +91,10 @@ CHZZK_NID_SES = _env_str("CHZZK_NID_SES", "")
 CHAT_REQUEST_DELAY = _env_float("CHZZK_CHAT_DELAY", 0.12)   # 매너 타임(초)
 CHAT_MAX_PAGES = _env_int("CHZZK_CHAT_MAX_PAGES", 20000)
 CHAT_MAX_RETRY = _env_int("CHZZK_CHAT_MAX_RETRY", 3)
+# 도배 방어. 실제 채팅은 평균 3자 안팎이라 120자면 정상 발화는 안 잘립니다.
+# (상한이 없으면 1000자 도배 220건이 프롬프트 13만 자로 들어가 컨텍스트가 터집니다)
+CHAT_MAX_MESSAGE_LEN = _env_int("CHZZK_CHAT_MAX_MSG_LEN", 120)
+CHAT_SLICE_MAX_CHARS = _env_int("CHZZK_CHAT_SLICE_MAX_CHARS", 12000)
 
 # ---------------------------------------------------------------- 피크(Peak) 탐지 전략
 PEAK_SPIKE_RATIO = _env_float("CHZZK_PEAK_RATIO", 2.5)      # 이동평균 대비 배율

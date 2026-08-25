@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import config
 from modules import (chat_crawler, downloader, llm_prompt, stt_engine,
-                     title_style, trigger_learner)
+                     title_style, timeline_group, trigger_learner)
 from modules.chzzk_api import fetch_video_meta
 from modules.task_store import store
 from modules.utils import dedupe_timeline, parse_video_no, sec_to_hms
@@ -126,6 +126,16 @@ def run_pipeline(task_id: str, vod_url: str, api_key: str,
         guard()
 
         timeline = dedupe_timeline(timeline)
+
+        # ---------------------------------------------------- 2단 구조로 묶기
+        # 사람이 쓰는 타임라인은 평평하지 않습니다.
+        #   【 섹션 】 아래에 본 항목, 손님 등장 뒤에는 '- ' 서브 항목이 붙습니다.
+        timeline = timeline_group.attach_subitems(timeline)
+        sections = timeline_group.build_sections(timeline, api_key, provider, model)
+        if sections:
+            store.log(task_id, "구간 묶음: "
+                               + " / ".join(s["title"] for s in sections))
+
         store.finish(task_id, {
             "vod_id": video_no,
             "vod_title": meta["title"],
@@ -135,6 +145,7 @@ def run_pipeline(task_id: str, vod_url: str, api_key: str,
             "chat_count": len(chat_log),
             "peak_count": len(peaks),
             "timeline": timeline,
+            "sections": sections,
         })
 
     except CancelledError:
@@ -230,14 +241,21 @@ def _empty_result(video_no: str, meta: dict, chat_count: int) -> dict:
 
 # ==================================================================== MOCK 모드
 _MOCK_TITLES = [
-    ("새벽 2시에 난입한 불청객", "join"),
-    ("갑자기 분위기 공포게임", "topic_change"),
-    ("여기서 현타 제대로 옴", "highlight"),
-    ("시청자 참여로 판 뒤집힌 순간", "funny"),
-    ("역대급 후원 릴레이 터짐", "donation"),
-    ("게임 접고 즉흥 노래방", "topic_change"),
-    ("본인 흑역사 자폭 썰", "funny"),
-    ("보스 막타 직전 렉 걸림", "highlight"),
+    # 정답 데이터에서 배운 말투 그대로. UI 확인용이면서 목표 말투의 견본이기도 합니다.
+    ("이쁘다고 말해~", "highlight"),
+    ("니니아", "join"),
+    ("자기소개 연습했던 니아", "funny"),
+    ("니아야 내일 볼까?", "highlight"),
+    ("독케익", "join"),
+    ("티배깅 하고 간 요망한 망내", "funny"),
+    ("고래다!", "highlight"),
+    ("그게 뭔데", "funny"),
+    ("얘들아 그거 알아? 대머리독수리는 대머리대머리수리야", "funny"),
+    ("나 5분만 / 응~", "highlight"),
+    ("4주년 축하 제로투", "donation"),
+    ("난파선", "topic_change"),
+    ("연리 선장님의 해산 허가", "highlight"),
+    ("ㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎ", "funny"),
 ]
 
 
@@ -261,7 +279,8 @@ def _run_mock(task_id: str, video_no: str) -> None:
     sec = random.randint(600, 1800)
     timeline = []
     for title, kind in _MOCK_TITLES:
-        sec += random.randint(900, 2400)   # 항상 시간순으로 증가
+        # 정답 데이터의 밀도(중앙값 3.5분)에 맞춥니다. 항상 시간순으로 증가.
+        sec += random.randint(150, 420)
         timeline.append({
             "time": sec_to_hms(sec),
             "time_sec": sec,
@@ -270,6 +289,16 @@ def _run_mock(task_id: str, video_no: str) -> None:
             "confidence": round(random.uniform(0.6, 0.95), 2),
             "chat_volume": random.randint(40, 900),
         })
+
+    # 2단 구조도 목 데이터에 넣어야 UI를 실제로 확인할 수 있습니다.
+    timeline = timeline_group.attach_subitems(timeline)
+    mid = timeline[len(timeline) // 2]["time_sec"]
+    sections = [
+        {"start_sec": timeline[1]["time_sec"], "start": timeline[1]["time"],
+         "title": "친구들에게 디코/전화", "note": ""},
+        {"start_sec": mid, "start": sec_to_hms(mid),
+         "title": "래프트", "note": "w. 유봄냥, 해블린"},
+    ]
 
     store.finish(task_id, {
         "vod_id": video_no,
@@ -280,4 +309,5 @@ def _run_mock(task_id: str, video_no: str) -> None:
         "chat_count": 128_400,
         "peak_count": len(timeline),
         "timeline": timeline,
+        "sections": sections,
     })

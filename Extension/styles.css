@@ -521,3 +521,23 @@
 @media (prefers-reduced-motion: reduce) {
   *, *::after { animation: none !important; transition: none !important; }
 }
+
+/* ── 2단 구조: 섹션 헤더와 서브 항목 ──────────────────────────────
+   사람이 쓴 타임라인의 【 】 / '- ' 표기를 화면에서도 그대로 보여줍니다. */
+.ti-section {
+  display: flex; align-items: baseline; gap: 6px;
+  margin: 14px 0 4px; padding: 0 4px;
+  font-size: 12px; font-weight: 700; letter-spacing: .02em;
+  color: #00ffa3;
+}
+.ti-section::before { content: '【'; opacity: .5; font-weight: 400; }
+.ti-section > span::after { content: ' 】'; opacity: .5; font-weight: 400; }
+.ti-section em { font-style: normal; font-size: 11px; color: #8b8d91; }
+.ti-section:first-child { margin-top: 2px; }
+
+.ti.sub { margin-left: 20px; }
+.ti.sub::before {
+  content: '-'; position: absolute; left: -13px; top: 10px;
+  color: #5c5e63; font-weight: 700;
+}
+.ti.sub .badge { opacity: .72; }
