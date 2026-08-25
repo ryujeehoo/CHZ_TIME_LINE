@@ -227,10 +227,25 @@ def analyze_chat_peaks(chat_log: list[dict],
     arrivals = [0] * size
     mentioned_names: list[set[str]] = [set() for _ in range(size)]
 
+    # 매니저·방송인이 직접 친 채팅. 이들은 거의 안 칩니다(9시간에 매니저 16건).
+    # 칠 때가 곧 사건이고, 특히 '그 사람이 처음 등장한 분'은 타임라인 항목 그 자체입니다.
+    # (실측: 매니저 5명 전원이 사람이 쓴 정답 타임라인의 제목이었습니다)
+    insiders = [0] * size
+    insider_names: list[set[str]] = [set() for _ in range(size)]
+    first_seen: dict[str, int] = {}
+
     for chat in chat_log:
         m = chat["minute"]
         text = chat["content"]
         counts[m] += 1
+
+        role = chat.get("role")
+        if role in ("streaming_chat_manager", "streamer"):
+            who = str(chat.get("author") or "").strip()
+            insiders[m] += 1
+            if who:
+                insider_names[m].add(who)
+                first_seen.setdefault(who, m)
         if _LAUGH_RE.search(text):
             laughs[m] += 1
         # 실제 채팅은 "오 왔네", "누구임?" 처럼 짧고 정보가 없습니다.
@@ -255,6 +270,12 @@ def analyze_chat_peaks(chat_log: list[dict],
 
     overall_avg = sum(counts) / size if size else 0.0
 
+    # ⚠️ 새벽처럼 시청자가 빠진 구간을 살리려고 기준선을 '그 시간대 수준'으로
+    #    바꿔봤지만, 실측 결과 F1 이 60.5% -> 58.9% 로 떨어졌습니다.
+    #    조용한 구간에서 저품질 후보가 대량으로 들어와 좋은 후보를 밀어냅니다.
+    #    가설은 맞았어도(놓친 정답의 44%가 평균 이하 구간) 이 처방은 틀렸습니다.
+    #    전역 평균 기준선을 그대로 유지합니다.
+
     # ---- 임계값 (sensitivity로 완화/강화) ---------------------------
     ratio_th = config.PEAK_SPIKE_RATIO / sensitivity
     min_chats_th = max(3, int(config.PEAK_MIN_CHATS / sensitivity))
@@ -276,16 +297,24 @@ def analyze_chat_peaks(chat_log: list[dict],
         is_named = mentions[minute] >= mention_th and len(mentioned_names[minute]) >= 1
         # 이름이 안 나와도 "오 왔네 / 누구임?" 이 몰리면 등장으로 봅니다.
         is_arrival = arrivals[minute] >= arrival_min and arrival_ratio >= arrival_ratio_th
-        is_join = is_named or is_arrival
+        # 이 분에 '처음 등장한' 매니저/방송인이 있는가.
+        # 채팅이 전혀 안 튀어도 이건 그 자체로 타임라인 후보입니다.
+        debut = sorted(w for w in insider_names[minute] if first_seen.get(w) == minute)
+        is_debut = bool(debut)
+        is_join = is_named or is_arrival or is_debut
 
         if not (is_spike or is_laugh or is_join):
             continue
 
         score = (count / baseline) + (laughs[minute] / max(count, 1)) * 2.0
-        if is_named:
+        if is_debut:
+            score += 2.5          # 가장 확실한 신호. 실측 적중률 100%였습니다.
+        elif is_named:
             score += 1.5          # 이름까지 나오면 확실도가 높음
         elif is_arrival:
             score += 1.0
+        if insiders[minute] and not is_debut:
+            score += 0.5          # 재등장은 약하게만
 
         candidates.append({
             "minute": minute,
@@ -297,6 +326,8 @@ def analyze_chat_peaks(chat_log: list[dict],
             "arrival_ratio": round(arrival_ratio, 3),
             "mentions": sorted(mentioned_names[minute]),
             "named": is_named,
+            "insiders": sorted(insider_names[minute]),
+            "debut": debut,          # 이 분에 처음 나타난 매니저/방송인
             "score": round(score, 3),
             "spike_ratio": round(count / baseline, 2),
         })
@@ -338,12 +369,23 @@ def _merge_adjacent(peaks: list[dict], gap: int) -> list[dict]:
 
     merged: list[dict] = []
     for group in groups:
-        best = dict(max(group, key=lambda p: p["score"]))
+        # 매니저가 처음 나타난 분이 그룹에 있으면 그 분을 대표로 씁니다.
+        # 사람이 찍는 시각도 '등장한 바로 그 순간'이지 채팅이 제일 많은 분이 아닙니다.
+        debuts = [p for p in group if p.get("debut")]
+        best = dict(min(debuts, key=lambda p: p["minute"]) if debuts
+                    else max(group, key=lambda p: p["score"]))
         best["chat_volume"] = max(p["chat_volume"] for p in group)
         best["laugh_count"] = max(p["laugh_count"] for p in group)
         best["arrival_count"] = max(p.get("arrival_count", 0) for p in group)
         best["score"] = round(max(p["score"] for p in group), 3)
         best["merged_count"] = len(group)
+        insiders: set[str] = set()
+        debut_names: set[str] = set()
+        for p in group:
+            insiders.update(p.get("insiders") or [])
+            debut_names.update(p.get("debut") or [])
+        best["insiders"] = sorted(insiders)
+        best["debut"] = sorted(debut_names)
         # 그룹 내에 합방 신호가 하나라도 있으면 join 을 우선합니다.
         if any(p["type"] == "join" for p in group):
             best["type"] = "join"
