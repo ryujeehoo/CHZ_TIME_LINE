@@ -61,7 +61,9 @@ SYSTEM_PROMPT = f"""너는 이 방송을 처음부터 끝까지 챙겨 본 시�
 4. type 분류:
    join(다른 사람 합류) / topic_change(주제·게임 전환) /
    highlight(사건·텐션 폭발) / funny(웃음) / donation(후원·이벤트)
-5. confidence 는 정직하게 매겨. 근거가 반응뿐이면 0.4~0.6, 대화 내용까지 명확하면 0.8 이상.
+5. confidence 는 '자신 없을 때 낮추는 용도'로만 써. 높게 부르는 건 의미 없어 —
+   최종 신뢰도는 기계가 근거(음성 유무·화자 수·이름 근거·밈)를 세어서 따로 계산해.
+   네가 준 값은 상한으로만 쓰이니까, 추측이면 0.3 처럼 낮게 줘.
 6. 별 일 없이 잡담만 흐르면 title 을 빈 문자열("")로 줘. 억지로 만들지 마.
 
 [출력 형식]
@@ -406,7 +408,7 @@ def generate_timeline_chapter(api_key: str,
     if parsed is None:
         return None
 
-    return sanitize_chapter(parsed, peak, hints)
+    return sanitize_chapter(parsed, peak, hints, dialogue)
 
 
 def _read_choice(data: dict) -> tuple[str, str]:
@@ -425,6 +427,50 @@ def _read_choice(data: dict) -> tuple[str, str]:
     return text, str(choice.get("finish_reason") or "")
 
 
+def evidence_confidence(peak: dict | None, dialogue: list[dict] | None,
+                        hints: dict | None) -> float:
+    """
+    '이 항목을 얼마나 믿을 수 있나'를 **근거로부터** 계산합니다.
+
+    LLM이 스스로 매기는 confidence 는 못 믿습니다. 실측에서 STT가 통째로
+    없는 상황인데도 4건 전부 0.8 을 줬습니다. 자기 확신도를 정직하게
+    못 매기므로, 실제로 무엇을 근거로 삼았는지를 세어서 대신 씁니다.
+    """
+    hints = hints or {}
+    peak = peak or {}
+    score = 0.20                                    # 근거가 아무것도 없을 때의 바닥
+
+    has_voice = bool(dialogue)
+    if has_voice:
+        score += 0.25                               # 무슨 말을 했는지 안다
+        if len(dialogue) >= 10:
+            score += 0.05
+    if (hints.get("speakers") or {}).get("count", 0) >= 2:
+        score += 0.10                               # 목소리가 둘 이상 = 손님
+    if peak.get("debut"):
+        score += 0.20                               # 매니저 첫 등장. 실측 적중률 높음
+    elif peak.get("named"):
+        score += 0.15                               # 사전에 있는 이름이 채팅에 나옴
+    elif peak.get("arrival_count", 0) >= config.ARRIVAL_MIN_COUNT:
+        score += 0.05                               # 등장 반응만 있음 (약한 근거)
+    if any(c.get("kind") == "복붙밈" for c in hints.get("title_candidates") or []):
+        score += 0.15                               # 시청자가 이름 붙여준 장면
+    if hints.get("verbal"):
+        score += 0.10                               # 말버릇 트리거가 시각까지 짚어줌
+    if hints.get("insider_chats"):
+        score += 0.05
+    try:
+        if float(peak.get("spike_ratio") or 0) >= 3.0:
+            score += 0.05
+    except (TypeError, ValueError):
+        pass
+
+    # 음성이 없으면 '무슨 일이 있었는지'는 결국 추측입니다. 상한을 둡니다.
+    if not has_voice:
+        score = min(score, 0.55)
+    return round(max(0.1, min(1.0, score)), 2)
+
+
 def _title_source(title: str, hints: dict | None) -> str:
     """제목이 시청자 채팅에서 온 것인지 표시합니다. (UI에서 뱃지로 보여줌)"""
     from modules.utils import similarity
@@ -434,7 +480,8 @@ def _title_source(title: str, hints: dict | None) -> str:
     return "ai"
 
 
-def sanitize_chapter(parsed: dict, peak: dict | None, hints: dict | None = None) -> dict | None:
+def sanitize_chapter(parsed: dict, peak: dict | None, hints: dict | None = None,
+                     dialogue: list[dict] | None = None) -> dict | None:
     """
     LLM 출력값을 검증/교정합니다.
       · 제목이 비면 버림
@@ -462,10 +509,13 @@ def sanitize_chapter(parsed: dict, peak: dict | None, hints: dict | None = None)
             chapter_sec = (int(in_range[0]["time_sec"]) if in_range
                            else int(peak.get("peak_sec", start)))
 
+    # LLM이 스스로 매긴 값은 못 믿습니다(실측: STT가 없어도 전부 0.8).
+    # 근거로 계산한 값을 쓰되, LLM이 더 낮게 봤다면 그 겸손은 존중합니다.
     try:
-        confidence = float(parsed.get("confidence", 0.7))
+        claimed = float(parsed.get("confidence", 1.0))
     except (TypeError, ValueError):
-        confidence = 0.7
+        claimed = 1.0
+    confidence = min(evidence_confidence(peak, dialogue, hints), max(0.1, claimed))
 
     return {
         "time": sec_to_hms(chapter_sec),

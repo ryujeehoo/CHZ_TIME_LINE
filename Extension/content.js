@@ -523,7 +523,7 @@
             <span class="ti-tags">
               <span class="tag ${meta.color}">${meta.icon} ${meta.label}</span>
               ${item.chat_volume ? `<span class="tag mute">💬 ${item.chat_volume}</span>` : ''}
-              <span class="tag mute" title="AI 신뢰도">${confidence}%</span>
+              <span class="tag mute" title="근거 신뢰도 — 음성·화자 수·이름 근거·시청자 밈을 세어 계산합니다. AI가 스스로 매긴 값이 아닙니다">${confidence}%</span>
             </span>
           </span>
           <button class="row-copy" data-copy="${index}" title="이 줄 복사">⧉</button>

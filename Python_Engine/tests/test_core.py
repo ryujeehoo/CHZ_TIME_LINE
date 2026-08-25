@@ -298,9 +298,38 @@ def test_sanitize_chapter_corrects_hallucinated_time():
     assert sanitize_chapter({"time": "01:23:00", "title": ""}, peak) is None
     assert sanitize_chapter({"time": "01:23:00", "title": "없음"}, peak) is None
 
-    # confidence 범위 보정
-    assert sanitize_chapter({"time": "01:23:00", "title": "x", "confidence": 9}, peak)["confidence"] == 1.0
-    assert sanitize_chapter({"time": "01:23:00", "title": "x", "confidence": "이상"}, peak)["confidence"] == 0.7
+    # confidence 는 LLM 말이 아니라 '근거'로 정합니다.
+    # (실측: STT가 통째로 없는데도 LLM은 4건 전부 0.8을 줬습니다)
+    high = sanitize_chapter({"time": "01:23:00", "title": "x", "confidence": 9}, peak)
+    assert high["confidence"] <= 0.55, "음성이 없으면 0.55를 넘으면 안 된다"
+    bad = sanitize_chapter({"time": "01:23:00", "title": "x", "confidence": "이상"}, peak)
+    assert 0.1 <= bad["confidence"] <= 1.0
+
+    # LLM이 스스로 낮게 봤다면 그 겸손은 존중합니다
+    humble = sanitize_chapter({"time": "01:23:00", "title": "x", "confidence": 0.15}, peak)
+    assert humble["confidence"] <= 0.15
+
+
+def test_evidence_confidence_reflects_actual_evidence():
+    from modules.llm_prompt import evidence_confidence
+
+    nothing = evidence_confidence({}, None, {})
+    voiced = evidence_confidence({"named": True}, [{"text": "x"}] * 12,
+                                 {"speakers": {"count": 2}})
+    assert nothing < 0.3, f"근거가 없는데 {nothing}"
+    assert voiced > nothing, "음성이 있으면 더 높아야 한다"
+
+    # 음성이 없으면 아무리 근거가 쌓여도 상한이 걸린다
+    loaded = evidence_confidence(
+        {"debut": ["만디"], "spike_ratio": 9.0}, None,
+        {"title_candidates": [{"kind": "복붙밈"}], "verbal": [{}],
+         "insider_chats": [{}], "speakers": {"count": 3}})
+    assert loaded <= 0.55, f"음성 없이 {loaded} 은 과합니다"
+
+    # 매니저 첫 등장은 단순 등장 반응보다 확실합니다
+    debut = evidence_confidence({"debut": ["니니아"]}, None, {})
+    arrival = evidence_confidence({"arrival_count": 99}, None, {})
+    assert debut > arrival
 
 
 def test_rate_limiter():
