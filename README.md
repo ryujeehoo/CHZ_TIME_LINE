@@ -10,6 +10,9 @@
 
 > 개인 사이드 프로젝트입니다. 치지직 공식 서비스와 무관합니다.
 
+> **다른 PC에서 이어서 작업하신다면 [HANDOFF.md](HANDOFF.md) 를 먼저 보세요.**
+> 지금 어디까지 됐고 뭐가 남았는지, 새 환경에서 뭘 해야 하는지 정리돼 있습니다.
+
 ---
 
 ## 어떻게 1시간 안에 끝내나
@@ -150,6 +153,7 @@ Python_Engine/
                     task_store · pipeline · utils · chzzk_api
   tools/            find_models.py · check_chzzk.py
                     score_timeline.py · check_rpm.py · torture_test.py
+                    doctor.py  ← 새 PC에서 제일 먼저
   tests/            의존성 없이 도는 단위 테스트 (46개)
     fixtures/       사람이 쓴 정답 타임라인 3편 (말투 학습·검증용)
 docs/               설계 문서

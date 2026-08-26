@@ -38,3 +38,6 @@ dist/
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# 환경 진단 보고서 (PC마다 다름)
+doctor_report.txt
