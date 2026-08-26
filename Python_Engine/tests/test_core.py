@@ -968,6 +968,65 @@ def test_generate_chapter_returns_item_without_network():
     assert peak["start_sec"] <= item["time_sec"] <= peak["end_sec"]
 
 
+def test_merge_gap_smaller_than_human_spacing():
+    """
+    회귀: 병합 간격이 재현율의 최대 병목이었다. (2026-08-26)
+
+    사람이 쓴 정답은 연속 항목의 26~58%가 4분 이내 간격이다. 그런데 기본
+    병합 간격이 4분이라, 사람이 별개로 찍는 순간들을 하나로 뭉갰다.
+
+    낚시방법 편 실측: 후보 346개가 정답의 83.8%를 커버하는데,
+    4분 병합이 108개로 줄이면서 54.5%로 떨어졌다. (병합에서만 29건 증발)
+
+    간격을 다시 키우려는 사람을 위해 근거를 여기 박아둔다.
+    """
+    from pathlib import Path
+    import config
+
+    fixtures = sorted(Path(__file__).parent.joinpath("fixtures").glob("gt_*.txt"))
+    assert fixtures, "정답 파일이 있어야 이 테스트가 의미 있다"
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from tools.score_timeline import parse_truth
+
+    tight_ratios = []
+    for path in fixtures:
+        items, _ = parse_truth(path)
+        gaps = [(items[i + 1]["time_sec"] - items[i]["time_sec"]) / 60
+                for i in range(len(items) - 1)]
+        assert gaps, f"{path.name}: 항목이 너무 적다"
+        tight = sum(1 for g in gaps if g <= config.PEAK_MERGE_GAP_MIN)
+        tight_ratios.append(tight / len(gaps))
+
+    worst = max(tight_ratios)
+    assert worst <= 0.35, (
+        f"병합 간격 {config.PEAK_MERGE_GAP_MIN}분이면 사람이 별개로 찍은 항목의 "
+        f"{worst * 100:.0f}%가 뭉개진다. 간격을 줄여라. "
+        f"(근거: tools/diagnose_recall.py)"
+    )
+
+
+def test_bare_name_title_is_flagged():
+    """
+    회귀: 말투 규칙이 '손님이 오면 이름만 써라, 그게 표준형'이라고 했는데,
+    정답 366건 중 이름만 쓴 제목은 2건(0.5%)뿐이었다. 2건을 표준형으로
+    일반화한 규칙이었고, 그 결과 LLM 출력의 6%가 "샤메이", "추네" 처럼
+    아무 정보 없는 이름 한 줄이 됐다.
+
+    이름만 있는 제목은 잡고, 이름 뒤에 사건이 붙으면 통과시켜야 한다.
+    """
+    from modules.title_style import style_flags
+
+    for bare in ("연리", "모라라", "  릴파  "):
+        flags = style_flags(bare)
+        assert any("이름만" in f for f in flags), f"{bare!r} 를 못 잡았다: {flags}"
+
+    for ok in ("연리 계속하자", "테리랑 디코 시작", "독케익 너도 슬리데린이야",
+               "선장 모자", "그게 뭔데"):
+        flags = style_flags(ok)
+        assert not any("이름만" in f for f in flags), f"{ok!r} 를 오탐했다: {flags}"
+
+
 def test_section_title_cannot_forge_markup():
     """
     회귀: 섹션 제목은 LLM이 쓴 글자가 그대로 사용자 클립보드로 간다.

@@ -137,10 +137,30 @@ def check_gpu() -> list[str]:
     import config
     say(f"  모델 설정: {config.WHISPER_MODEL} (언어 {config.WHISPER_LANGUAGE})")
     if config.ENABLE_DIARIZATION:
-        if config.HF_TOKEN:
-            say("  화자 분리: ✅ 켜짐 (HF 토큰 있음)")
-        else:
+        if not config.HF_TOKEN:
             say("  화자 분리: ⚠️ 켜짐인데 HF_TOKEN 이 없음 → 텍스트 변환만 동작")
+            return problems
+        # 토큰이 '있다'와 '쓸 수 있다'는 다릅니다. pyannote 는 모델마다 약관
+        # 동의가 따로라, 하나만 빠져도 실행 시점에 조용히 꺼집니다.
+        # 그걸 여기서 미리 알려주지 않으면 12시간짜리 분석을 다 돌리고 나서야
+        # 화자 분리가 없다는 걸 알게 됩니다.
+        try:
+            from modules.stt_engine import _diagnose_diarization_failure
+            blockers = _diagnose_diarization_failure()
+        except Exception as exc:
+            say(f"  화자 분리: ⚠️ 확인 실패 — {exc}")
+            return problems
+
+        if blockers and "정상" in blockers[0]:
+            say("  화자 분리: ✅ 켜짐 (토큰·약관 동의 확인됨)")
+        elif blockers:
+            say("  화자 분리: ⚠️ 텍스트 변환만 동작합니다")
+            for line in blockers:
+                say(f"      {line}")
+            problems.append("화자 분리: pyannote 모델 약관 동의가 필요합니다 "
+                            "(위 링크 참고). STT 자체는 정상 동작합니다.")
+        else:
+            say("  화자 분리: ✅ 켜짐 (HF 토큰 있음)")
     return problems
 
 

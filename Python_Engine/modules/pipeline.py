@@ -119,7 +119,8 @@ def run_pipeline(task_id: str, vod_url: str, api_key: str,
         # ---------------------------------------------------- 3단계: STT
         store.set_step(task_id, 3, f"AI 음성 분석 준비 중... (총 {len(peaks)}개 구간)")
         stt_results = stt_engine.run_stt_on_peaks(
-            audio_path, peaks, progress(3), cancelled, whisper_model
+            audio_path, peaks, progress(3), cancelled, whisper_model,
+            video_no=video_no,
         )
         guard()
 

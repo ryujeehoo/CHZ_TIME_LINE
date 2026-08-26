@@ -9,8 +9,11 @@ stt_engine.py - [2단계 뇌] 피크 구간만 잘라서 WhisperX로 텍스트 +
 from __future__ import annotations
 
 import gc
+import json
 import os
+import re
 import subprocess
+import sys
 from pathlib import Path
 from typing import Callable
 
@@ -26,6 +29,121 @@ def _noop(_message: str, _ratio: float) -> None:
 
 class STTError(RuntimeError):
     pass
+
+
+# 화자 분리가 실제로 쓰는 모델들. speaker-diarization-3.1 은 껍데기라
+# 여기에만 동의하면 되는 줄 알기 쉬운데, 안쪽 segmentation-3.0 에도
+# 따로 동의해야 합니다. (실측: 후자만 403 이라 원인 찾기가 어려웠습니다)
+#
+# 권한 확인은 반드시 '실제 파일'로 해야 합니다. /api/models/... 나
+# .../tree/main 같은 메타데이터 경로는 동의하지 않은 gated 모델에도
+# 200 을 돌려주기 때문에 통과한 것처럼 보입니다.
+_DIARIZATION_REPOS = (
+    ("pyannote/speaker-diarization-3.1", "config.yaml"),
+    ("pyannote/segmentation-3.0", "pytorch_model.bin"),
+)
+
+
+def _diagnose_diarization_failure() -> list[str]:
+    """
+    화자 분리가 안 될 때 '무엇을 하면 되는지'를 알려줍니다.
+
+    pyannote 는 실패 사유를 뭉뚱그려 "토큰이 없거나 gated 모델입니다"로만
+    말해서, 토큰이 멀쩡한데도 토큰을 의심하게 만듭니다. 실제로는 모델별
+    약관 동의가 개별이라 하나만 빠져도 이 메시지가 뜹니다.
+    어느 저장소가 막혔는지 직접 확인해서 링크까지 찍어 줍니다.
+    """
+    if not config.HF_TOKEN:
+        return ["HF_TOKEN 이 비어 있습니다. .env 에 넣어 주세요."]
+
+    try:
+        import requests
+    except ImportError:
+        return []
+
+    headers = {"Authorization": f"Bearer {config.HF_TOKEN}"}
+    try:
+        who = requests.get("https://huggingface.co/api/whoami-v2",
+                           headers=headers, timeout=10)
+        if who.status_code != 200:
+            return [f"HF 토큰이 거부됐습니다 (HTTP {who.status_code}). "
+                    "https://huggingface.co/settings/tokens 에서 다시 발급하세요."]
+    except requests.RequestException:
+        return []
+
+    blocked = []
+    for repo, probe_file in _DIARIZATION_REPOS:
+        try:
+            resp = requests.head(
+                f"https://huggingface.co/{repo}/resolve/main/{probe_file}",
+                headers=headers, timeout=10, allow_redirects=True)
+            if resp.status_code in (401, 403):
+                blocked.append(repo)
+        except requests.RequestException:
+            return []
+
+    if not blocked:
+        return ["HF 접근 권한은 정상입니다. 라이브러리 버전 충돌일 수 있습니다."]
+
+    lines = ["토큰은 유효하지만 아래 모델의 약관에 동의하지 않았습니다:"]
+    lines += [f"  https://huggingface.co/{repo}  (동의 버튼 클릭)" for repo in blocked]
+    lines.append("동의 후 다시 실행하면 화자 분리가 켜집니다.")
+    return lines
+
+
+def _patch_hf_use_auth_token() -> None:
+    """
+    pyannote(화자 분리)가 huggingface_hub 1.x 에서 못 뜨는 문제를 막습니다.
+
+    pyannote.audio 3.4.0 은 모델을 받을 때 `hf_hub_download(use_auth_token=...)`
+    를 호출하는데, huggingface_hub 1.0 에서 이 인자가 `token` 으로 이름이
+    바뀌면서 삭제됐습니다. 그래서 토큰이 멀쩡해도 이렇게 실패합니다:
+
+        hf_hub_download() got an unexpected keyword argument 'use_auth_token'
+
+    'HF 토큰이 잘못됐나' 로 오진하기 딱 좋은 메시지지만 토큰 문제가 아닙니다.
+
+    정공법은 pyannote 4.x 업그레이드지만, 이 프로젝트의 의존성 조합은
+    이미 아슬아슬합니다. (whisperx 는 ctranslate2<4.5 를 요구하는데 그 버전대는
+    cuDNN 문제로 못 쓰고, speechbrain 은 1.0.3 에 고정돼 있습니다)
+    돌아가는 STT 를 흔들지 않기 위해, 옛 인자명을 새 인자명으로 옮겨주는
+    얇은 호환층만 둡니다. pyannote 를 4.x 로 올리면 이 함수는 지워도 됩니다.
+    """
+    try:
+        import huggingface_hub
+    except ImportError:
+        return
+
+    download = getattr(huggingface_hub, "hf_hub_download", None)
+    if download is None or getattr(download, "_chzzk_shimmed", False):
+        return
+
+    import inspect
+    try:
+        params = inspect.signature(download).parameters
+    except (TypeError, ValueError):
+        return
+    # 아직 use_auth_token 을 받는 구버전이면 건드릴 필요가 없습니다.
+    if "use_auth_token" in params or "token" not in params:
+        return
+
+    def shimmed(*args, **kwargs):
+        if "use_auth_token" in kwargs:
+            token = kwargs.pop("use_auth_token")
+            kwargs.setdefault("token", token)
+        return download(*args, **kwargs)
+
+    shimmed._chzzk_shimmed = True
+    huggingface_hub.hf_hub_download = shimmed
+    # pyannote 는 `from huggingface_hub import hf_hub_download` 로 이미 자기
+    # 이름공간에 복사해 뒀을 수 있으므로 그쪽도 같이 바꿔줍니다.
+    for name in ("pyannote.audio.core.pipeline", "pyannote.audio.core.model"):
+        module = sys.modules.get(name)
+        if module is not None and hasattr(module, "hf_hub_download"):
+            module.hf_hub_download = shimmed
+
+
+_patch_hf_use_auth_token()
 
 
 def _register_cudnn_dll_dir() -> None:
@@ -249,6 +367,8 @@ class WhisperXEngine:
                                               device=self.device)
         except Exception as exc:
             print(f"[stt] 화자 분리 비활성화 (사유: {exc})")
+            for line in _diagnose_diarization_failure():
+                print(f"[stt]   {line}")
             self.diarization_enabled = False
             self.diarize_model = None
 
@@ -336,16 +456,49 @@ class WhisperXEngine:
 
 
 # ==================================================================== 파이프라인 진입점
+def _stt_cache_path(video_no: str | None, model: str) -> Path | None:
+    """구간별 STT 결과를 담아둘 파일. video_no 를 모르면 캐시하지 않습니다."""
+    if not video_no:
+        return None
+    safe_model = re.sub(r"[^0-9A-Za-z._-]", "_", model)
+    return Path(config.CACHE_DIR) / f"stt_{video_no}_{safe_model}.json"
+
+
+def _load_stt_cache(path: Path | None) -> dict[str, list[dict]]:
+    if path is None or not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_stt_cache(path: Path | None, cache: dict[str, list[dict]]) -> None:
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+    except OSError as exc:
+        print(f"[stt] 캐시 저장 실패(무시): {exc}")
+
+
 def run_stt_on_peaks(full_audio_path: str,
                      target_peaks: list[dict],
                      progress: ProgressFn | None = None,
                      should_cancel: Callable[[], bool] | None = None,
-                     whisper_model: str | None = None) -> dict[int, dict]:
+                     whisper_model: str | None = None,
+                     video_no: str | None = None) -> dict[int, dict]:
     """
     피크 목록을 순회하며 조각을 잘라 STT를 돌립니다.
 
     반환: { peak_sec(int): {"peak": 원본피크, "dialogue": [...] } }
     한 구간이 실패해도 전체가 죽지 않도록 개별 try로 감쌉니다.
+
+    같은 영상·같은 모델의 구간 결과는 캐시에 남겨 재사용합니다.
+    12시간 영상의 STT 가 20분 걸리는데, 프롬프트나 피크 설정만 바꿔가며
+    결과를 비교할 때 매번 그걸 다시 기다릴 이유가 없습니다.
+    (오디오와 모델이 같으면 같은 구간의 STT 결과도 같습니다)
     """
     progress = progress or _noop
     should_cancel = should_cancel or (lambda: False)
@@ -354,13 +507,22 @@ def run_stt_on_peaks(full_audio_path: str,
         return {}
 
     engine = WhisperXEngine.instance(whisper_model)
-    engine.load_models(progress)
+    model_name = engine.model_name
+    cache_path = _stt_cache_path(video_no, model_name)
+    cache = _load_stt_cache(cache_path)
+
+    # 캐시가 전부 채워져 있으면 모델 로딩(수십 초)조차 건너뜁니다.
+    needed = [p for p in target_peaks if str(p["peak_sec"]) not in cache]
+    if needed:
+        engine.load_models(progress)
 
     chunk_dir = Path(config.CHUNK_DIR)
     chunk_dir.mkdir(parents=True, exist_ok=True)
 
     results: dict[int, dict] = {}
     total = len(target_peaks)
+    cache_hits = 0
+    new_since_save = 0
 
     for index, peak in enumerate(target_peaks):
         if should_cancel():
@@ -369,6 +531,13 @@ def run_stt_on_peaks(full_audio_path: str,
         start_sec = int(peak["start_sec"])
         duration = int(peak.get("duration_sec", config.CHUNK_DURATION_SEC))
         chunk_path = str(chunk_dir / f"chunk_{peak['peak_sec']}.wav")
+
+        cached = cache.get(str(peak["peak_sec"]))
+        if cached is not None:
+            cache_hits += 1
+            if cached:
+                results[peak["peak_sec"]] = {"peak": peak, "dialogue": cached}
+            continue
 
         base_ratio = index / total
         progress(
@@ -381,6 +550,12 @@ def run_stt_on_peaks(full_audio_path: str,
                 print(f"[stt] {sec_to_hms(start_sec)} 구간 컷 실패 - 건너뜁니다.")
                 continue
             dialogue = engine.transcribe_chunk(chunk_path, offset_sec=start_sec)
+            cache[str(peak["peak_sec"])] = dialogue
+            new_since_save += 1
+            # 12시간짜리 작업이 중간에 죽어도 여태 한 건 살아남게 주기적으로 씁니다.
+            if new_since_save >= 20:
+                _save_stt_cache(cache_path, cache)
+                new_since_save = 0
             if dialogue:
                 results[peak["peak_sec"]] = {"peak": peak, "dialogue": dialogue}
         except STTError:
@@ -394,6 +569,9 @@ def run_stt_on_peaks(full_audio_path: str,
             except OSError:
                 pass
 
+    _save_stt_cache(cache_path, cache)
+    if cache_hits:
+        print(f"[stt] 캐시 재사용 {cache_hits}/{total}구간")
     progress(f"음성 분석 완료 ({len(results)}개 구간)", 1.0)
     return results
 
