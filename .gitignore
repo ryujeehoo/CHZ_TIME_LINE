@@ -10,6 +10,7 @@ Python_Engine/cache/
 Python_Engine/logs/
 Python_Engine/learned_streamers.json
 Python_Engine/model_probe_result.json
+Python_Engine/task_result_*.json
 *.wav
 *.mp3
 *.m4a

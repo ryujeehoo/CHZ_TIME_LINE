@@ -77,7 +77,11 @@ def parse_truth(path: Path) -> tuple[list[dict], list[str]]:
 def load_result(path: Path) -> list[dict]:
     data = json.loads(path.read_text(encoding="utf-8"))
     if isinstance(data, dict):
+        # /api/v1/status 응답을 통째로 저장한 경우 timeline은 result 안에 있습니다.
+        # (HANDOFF.md가 안내하는 사용법이라 여기서 풀어줘야 합니다)
         data = data.get("timeline") or data.get("result") or data.get("chapters") or []
+    if isinstance(data, dict):
+        data = data.get("timeline") or data.get("chapters") or []
     out: list[dict] = []
     for row in data:
         if not isinstance(row, dict):

@@ -23,6 +23,13 @@ requests>=2.32.0
 torch>=2.1.0
 torchaudio>=2.1.0
 whisperx>=3.1.1
+# whisperx는 ctranslate2<4.5.0을 요구하지만, 그 버전대는 cuDNN 8을 찾다가
+# cuDNN 9만 갖고 있는 최신 torch(cu121) 환경에서 프로세스가 통째로 죽습니다.
+# (try/except로 못 잡습니다 - 엔진 서버가 같이 내려갑니다)
+# 4.8.1 + stt_engine.py의 _register_cudnn_dll_dir() 조합으로 실측 확인했습니다.
+ctranslate2>=4.8.1
+# 1.1.0은 pyannote VAD 로딩 중 k2_fsa 지연 임포트가 터집니다. (ImportError)
+speechbrain==1.0.3
 
 # --- 선택: .env 파일 사용 시 -------------------------------
 python-dotenv>=1.0.0

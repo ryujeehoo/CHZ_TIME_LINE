@@ -408,7 +408,7 @@ def generate_timeline_chapter(api_key: str,
     if parsed is None:
         return None
 
-    return sanitize_chapter(parsed, peak, hints, dialogue)
+    return sanitize_chapter(parsed, peak, hints, dialogue_log)
 
 
 def _read_choice(data: dict) -> tuple[str, str]:

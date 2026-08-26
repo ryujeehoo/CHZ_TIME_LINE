@@ -28,6 +28,43 @@ class STTError(RuntimeError):
     pass
 
 
+def _register_cudnn_dll_dir() -> None:
+    """
+    윈도우에서 ctranslate2(=faster-whisper 백엔드)가 cuDNN을 못 찾는 문제를 막습니다.
+
+    ctranslate2 휠은 자기 폴더에 cudnn64_9.dll(앞단)만 넣어두고, 실제 연산이
+    들어 있는 cudnn_ops64_9.dll 등 백엔드 DLL은 넣지 않습니다. 그러면 로딩이
+    'Could not locate cudnn_ops_infer64_8.dll' 또는 'Could not load symbol
+    cudnnGetLibConfig' 로 실패하는데, 이건 예외가 아니라 프로세스 통째 종료라
+    try/except로도 못 잡습니다. (엔진 서버가 통째로 죽습니다)
+
+    torch(cu121 휠)는 완전한 cuDNN 9 세트를 갖고 있으므로 그 폴더를 DLL 검색
+    경로에 등록해 한 세트로 통일합니다. import 시점에 한 번만 하면 됩니다.
+    """
+    if os.name != "nt":
+        return
+    try:
+        import ctranslate2
+        import torch
+    except ImportError:
+        return
+
+    # 반쪽짜리 cudnn64_9.dll이 torch의 완전한 세트보다 먼저 잡히면 안 됩니다.
+    stray = Path(ctranslate2.__file__).parent / "cudnn64_9.dll"
+    if stray.exists():
+        try:
+            stray.rename(stray.with_suffix(".dll.unused"))
+        except OSError:
+            pass
+
+    lib_dir = Path(torch.__file__).parent / "lib"
+    if lib_dir.is_dir():
+        os.add_dll_directory(str(lib_dir))
+
+
+_register_cudnn_dll_dir()
+
+
 # ==================================================================== ffmpeg 컷
 def crop_audio(input_file: str, start_sec: int, duration_sec: int, output_file: str) -> str | None:
     """

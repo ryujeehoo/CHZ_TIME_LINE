@@ -932,6 +932,42 @@ def test_llm_garbage_response_never_crashes():
             assert peak["start_sec"] <= out["time_sec"] <= peak["end_sec"]
 
 
+def test_generate_chapter_returns_item_without_network():
+    """
+    회귀: generate_timeline_chapter 의 마지막 줄이 존재하지 않는 이름(dialogue)을
+    참조해 NameError 로 죽던 버그. (매개변수 이름은 dialogue_log 다)
+
+    LLM 호출은 전부 성공했는데 조립 단계에서 터지므로 로그에는
+    '구간 처리 실패(건너뜀): name 'dialogue' is not defined' 만 남고
+    타임라인이 통째로 비어 나온다. 108구간 실측에서 결과 0개가 나왔다.
+
+    기존 파이프라인 테스트는 이 함수 자체를 가짜로 갈아끼워서 진짜 본문이
+    한 번도 실행되지 않았고, 그래서 57개 테스트가 전부 통과하고도 못 잡았다.
+    여기서는 네트워크만 막고 함수 본문은 실제로 끝까지 통과시킨다.
+    """
+    from modules import llm_prompt
+
+    peak = {"start_sec": 5540, "end_sec": 5780, "peak_sec": 5605, "chat_volume": 120}
+    dialogue = [{"time_sec": 5600, "speaker": "SPEAKER_00", "text": "와 이거 거미게다"}]
+    chat = [{"time_sec": 5605, "text": "ㅋㅋㅋㅋ"}]
+
+    original = llm_prompt._post_with_retry
+    llm_prompt._post_with_retry = lambda *a, **kw: {
+        "choices": [{"message": {"content":
+            '{"time":"01:33:25","title":"와 이거 거미게","type":"highlight","confidence":0.8}'},
+            "finish_reason": "stop"}]
+    }
+    try:
+        item = llm_prompt.generate_timeline_chapter(
+            "test-key", dialogue, chat, peak, "nvidia", None, {})
+    finally:
+        llm_prompt._post_with_retry = original
+
+    assert item is not None, "정상 응답인데 None 이 나왔다 (조립 단계에서 실패)"
+    assert item["title"] == "와 이거 거미게"
+    assert peak["start_sec"] <= item["time_sec"] <= peak["end_sec"]
+
+
 def test_section_title_cannot_forge_markup():
     """
     회귀: 섹션 제목은 LLM이 쓴 글자가 그대로 사용자 클립보드로 간다.
