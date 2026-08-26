@@ -54,7 +54,11 @@ winget install Gyan.FFmpeg
 
 ### 2) API 키 넣기
 
-`Python_Engine/.env` 를 만들고 (이 파일은 git에 안 올라갑니다):
+예시 파일이 들어 있으니 복사해서 채우면 됩니다. (`.env` 는 git에 안 올라갑니다)
+
+```bash
+copy .env.example .env
+```
 
 ```
 NVIDIA_API_KEY=nvapi-xxxxx
