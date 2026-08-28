@@ -102,12 +102,42 @@ def test_dedupe_timeline():
     items = [
         {"time": "01:00:00", "title": "공포게임 시작"},
         {"time": "01:00:30", "title": "완전 다른 사건"},   # 30초 차 -> 중복 처리
-        {"time": "02:00:00", "title": "공포게임 시작함"},   # 제목 유사 -> 중복 처리
+        {"time": "01:05:00", "title": "공포게임 시작함"},   # 5분 내 제목 유사 -> 중복
         {"time": "03:00:00", "title": "노래방 타임"},
     ]
     result = dedupe_timeline(items)
     assert [i["time"] for i in result] == ["01:00:00", "03:00:00"]
     assert similarity("공포게임 시작", "공포게임 시작함") > 0.7
+
+
+def test_dedupe_keeps_similar_titles_far_apart():
+    """
+    제목만 보고 지우면 몇 시간 떨어진 별개 사건이 날아갑니다.
+    실측: 낚시 방송의 'vs 참치'와 'vs 거대 피라냐'가 서로를 지웠습니다.
+    """
+    items = [
+        {"time": "01:00:00", "title": "vs 참치"},
+        {"time": "05:00:00", "title": "vs 참치"},   # 4시간 뒤 = 다른 사건
+    ]
+    assert len(dedupe_timeline(items)) == 2, "먼 곳의 같은 제목까지 지우면 안 됩니다"
+
+
+def test_dedupe_survives_human_ground_truth():
+    """
+    사람이 쓴 정답을 그대로 통과시켜 보는 시험입니다.
+    사람 기준을 많이 깎아내는 중복 제거는 그 자체가 결함입니다.
+    """
+    from tools.score_timeline import parse_truth
+    total = kept = 0
+    for path in sorted((Path(__file__).resolve().parent / "fixtures").glob("gt_*.txt")):
+        items, _ = parse_truth(path)
+        rows = [{"time": i["time"], "title": i["title"], "time_sec": i["time_sec"]}
+                for i in items]
+        total += len(rows)
+        kept += len(dedupe_timeline(rows))
+    assert total > 300, "정답 파일을 못 읽었습니다"
+    survival = kept / total
+    assert survival >= 0.97, f"사람 정답이 {survival:.1%} 밖에 안 남았습니다"
 
 
 # ==================================================================== 채팅 파싱
@@ -438,6 +468,51 @@ def test_verbal_trigger_fixes_hallucinated_time():
     # 트리거가 없으면 피크 시각으로
     plain = sanitize_chapter({"time": "23:59:59", "title": "x"}, peak, {"verbal": []})
     assert plain["time_sec"] == 660
+
+
+def test_llm_time_does_not_drift_off_peak():
+    """
+    ⚠️ 이 테스트가 막고 있는 것: LLM 이 답한 시각을 그대로 쓰는 동작입니다.
+
+    예전에는 분석 구간(피크-60초 ~ +180초) 안이기만 하면 통과시켰습니다.
+    정답 4편으로 재 보니 그 자유가 재현율을 74.8% → 65.7% 로 깎았습니다.
+    사람이 찍은 시각은 채팅 폭발 지점 위에 있습니다(중앙값 -3.8초, 앞뒤 51:49).
+    """
+    peak = {"start_sec": 600, "end_sec": 840, "peak_sec": 660}
+
+    # 구간 안이지만 피크에서 2분 뒤 -> 채점 허용오차(±90초) 밖으로 밀려납니다
+    drifted = sanitize_chapter({"time": "00:13:20", "title": "낚시 성공"}, peak)
+    assert drifted["time_sec"] == 660, "LLM 시각이 그대로 채택되면 안 됩니다"
+    assert drifted["time_source"] == "peak"
+    assert drifted["time_shift_sec"] == 0
+
+
+def test_llm_time_trusted_within_configured_radius():
+    """반경을 열어주면 그만큼은 LLM 시각을 따릅니다 (GPU 머신에서 A/B 하기 위한 손잡이)."""
+    peak = {"start_sec": 600, "end_sec": 840, "peak_sec": 660}
+    original = config.LLM_TIME_TRUST_RADIUS_SEC
+    try:
+        config.LLM_TIME_TRUST_RADIUS_SEC = 45
+        near = sanitize_chapter({"time": "00:11:30", "title": "낚시 성공"}, peak)   # +30초
+        assert near["time_sec"] == 690 and near["time_source"] == "llm"
+        assert near["time_shift_sec"] == 30
+        far = sanitize_chapter({"time": "00:13:20", "title": "낚시 성공"}, peak)    # +140초
+        assert far["time_sec"] == 660 and far["time_source"] == "peak"
+    finally:
+        config.LLM_TIME_TRUST_RADIUS_SEC = original
+
+
+def test_verbal_trigger_beats_peak_when_llm_points_at_it():
+    """트리거는 우리 코드가 STT 에서 찾은 시각입니다. LLM 이 그걸 가리켰다면 존중합니다."""
+    peak = {"start_sec": 600, "end_sec": 840, "peak_sec": 660}
+    hints = {"verbal": [{"time_sec": 800, "type": "join",
+                         "label": "디스코드 합류", "quote": "디코 들어갈게"}]}
+    out = sanitize_chapter({"time": "00:13:15", "title": "테리랑 디코 시작"}, peak, hints)
+    assert out["time_sec"] == 800 and out["time_source"] == "verbal"
+
+    # 트리거와 상관없는 곳을 가리켰으면 지어낸 것으로 봅니다
+    off = sanitize_chapter({"time": "00:11:55", "title": "x"}, peak, hints)
+    assert off["time_sec"] == 660 and off["time_source"] == "peak"
 
 
 def test_keypool_rotation_and_failover():

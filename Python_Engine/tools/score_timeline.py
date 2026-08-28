@@ -93,6 +93,8 @@ def load_result(path: Path) -> list[dict]:
             "time_sec": int(sec),
             "time": row.get("time") or sec_to_hms(sec),
             "title": str(row.get("title") or ""),
+            "time_source": row.get("time_source"),
+            "time_shift_sec": row.get("time_shift_sec"),
         })
     out.sort(key=lambda x: x["time_sec"])
     return out
@@ -179,6 +181,20 @@ def compare(truth_path: Path, result_path: Path, tol: int) -> int:
         sims = [similarity(m[0]["title"], m[1]["title"]) for m in matches]
         print(f"\n  시간 오차 중앙값 {statistics.median(gaps):.0f}초 (평균 {statistics.mean(gaps):.0f}초)")
         print(f"  제목 유사도 평균 {statistics.mean(sims):.3f}")
+
+    # 항목의 시각을 누가 정했는지. LLM 이 시각을 옮기면 재현율이 깎이므로
+    # (config.LLM_TIME_TRUST_RADIUS_SEC 주석의 표 참고) 그 비율을 봅니다.
+    sources = [r.get("time_source") for r in result if r.get("time_source")]
+    if sources:
+        tally = {k: sources.count(k) for k in sorted(set(sources))}
+        label = {"peak": "채팅 폭발 지점", "verbal": "말버릇 트리거", "llm": "LLM 이 옮김"}
+        print("\n  시각 근거  " + " · ".join(
+            f"{label.get(k, k)} {v}건({v/len(sources)*100:.0f}%)" for k, v in tally.items()))
+        shifted = [abs(r["time_shift_sec"]) for r in result
+                   if isinstance(r.get("time_shift_sec"), int) and r["time_shift_sec"]]
+        if shifted:
+            print(f"  옮겨진 {len(shifted)}건의 이동량 중앙값 "
+                  f"{statistics.median(shifted):.0f}초 (최대 {max(shifted)}초)")
 
     gen_scores = [style_score(r["title"]) for r in result]
     gt_scores = [style_score(t["title"]) for t in truth]
