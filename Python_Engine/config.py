@@ -266,7 +266,24 @@ DEFAULT_PROVIDER = _env_str("CHZZK_LLM_PROVIDER", "nvidia")
 LLM_TEMPERATURE = _env_float("CHZZK_LLM_TEMP", 0.7)
 # 추론형 모델(nemotron 등)은 답 앞에 생각을 길게 늘어놓습니다.
 # 여기서 잘리면 정작 JSON을 못 뱉고 끝나므로 넉넉히 잡습니다.
-LLM_MAX_TOKENS = _env_int("CHZZK_LLM_MAX_TOKENS", 900)
+# ------------------------------------------------------------------
+# 900 이었는데, 그게 결과를 갉아먹고 있었습니다. (2026-08-26 실측)
+#
+# 기본 모델인 openai/gpt-oss-20b 는 추론형이라 JSON 앞에 생각을 길게 씁니다.
+# ("We need to produce a JSON with time, title, type, confidence...")
+# 한 구간에 실제로 1,333 토큰을 썼는데 한도가 900 이라 답을 뱉기도 전에
+# 잘렸습니다(finish=length). 그러면 JSON 파싱이 실패하고 형식 재요청이
+# 한 번 더 나갑니다.
+#
+#     max_tokens=900   finish=length  파싱 실패 → 재요청
+#     max_tokens=2500  finish=stop    파싱 성공
+#
+# 실측 재생에서 158구간 중 68%가 이 재요청 경로를 탔습니다. 호출 수가 두 배가
+# 되니 분당 요청 상한에 그만큼 더 걸려 느려지고, 재요청마저 실패하면 그 구간은
+# 통째로 사라집니다. 넉넉히 잡는 편이 모든 면에서 낫습니다.
+# (출력 토큰은 상한일 뿐이라 짧게 끝나면 그만큼만 씁니다)
+# ------------------------------------------------------------------
+LLM_MAX_TOKENS = _env_int("CHZZK_LLM_MAX_TOKENS", 2500)
 # NVIDIA NIM은 모델이 잠들어 있으면 첫 호출에 40초 이상 걸립니다(콜드스타트).
 # 너무 짧게 잡으면 멀쩡한 모델을 실패로 처리하게 됩니다.
 LLM_TIMEOUT = _env_int("CHZZK_LLM_TIMEOUT", 150)

@@ -314,22 +314,26 @@ def test_evidence_confidence_reflects_actual_evidence():
     from modules.llm_prompt import evidence_confidence
 
     nothing = evidence_confidence({}, None, {})
-    voiced = evidence_confidence({"named": True}, [{"text": "x"}] * 12,
-                                 {"speakers": {"count": 2}})
     assert nothing < 0.3, f"근거가 없는데 {nothing}"
-    assert voiced > nothing, "음성이 있으면 더 높아야 한다"
 
-    # 음성이 없으면 아무리 근거가 쌓여도 상한이 걸린다
+    # 음성이 없으면 아무리 근거가 쌓여도 상한이 걸린다.
+    # (무슨 일이 있었는지는 결국 추측이 된다)
     loaded = evidence_confidence(
-        {"debut": ["만디"], "spike_ratio": 9.0}, None,
+        {"debut": ["만디"], "arrival_count": 99, "laugh_count": 99,
+         "chat_volume": 999}, None,
         {"title_candidates": [{"kind": "복붙밈"}], "verbal": [{}],
-         "insider_chats": [{}], "speakers": {"count": 3}})
+         "insider_chats": [{}]})
     assert loaded <= 0.55, f"음성 없이 {loaded} 은 과합니다"
 
-    # 매니저 첫 등장은 단순 등장 반응보다 확실합니다
-    debut = evidence_confidence({"debut": ["니니아"]}, None, {})
-    arrival = evidence_confidence({"arrival_count": 99}, None, {})
-    assert debut > arrival
+    # 등장 반응이 매니저 첫 등장보다 강한 신호다.
+    #
+    # 예전엔 반대로 단언했었다("매니저 첫 등장이 더 확실하다"). 정답 4편의
+    # 피크 641개로 실제 효과를 재보니 arrival>=6 이 +30.0%p, debut 이 +11.6%p 로
+    # 순서가 뒤집혔다. debut 은 표본이 13개뿐이라 원래 근거도 약했다.
+    dialogue = [{"text": "x"}] * 12
+    debut = evidence_confidence({"debut": ["니니아"]}, dialogue, {})
+    arrival = evidence_confidence({"arrival_count": 99}, dialogue, {})
+    assert arrival > debut, f"등장 반응 {arrival} 이 첫 등장 {debut} 보다 높아야 한다"
 
 
 def test_rate_limiter():
@@ -1025,6 +1029,56 @@ def test_bare_name_title_is_flagged():
                "선장 모자", "그게 뭔데"):
         flags = style_flags(ok)
         assert not any("이름만" in f for f in flags), f"{ok!r} 를 오탐했다: {flags}"
+
+
+def test_confidence_separates_strong_and_weak_evidence():
+    """
+    회귀: 신뢰도가 아무것도 구분하지 못하던 문제. (2026-08-26)
+
+    옛 공식은 신호가 없는 named 에 +0.15(피크의 72%가 해당), 가장 센 신호인
+    arrival 에는 +0.05 만 줬다. 게다가 has_voice 에 +0.25 를 줬는데 이제는
+    모든 구간에 STT 결과가 있어 상수다. 그래서 맞은 항목과 틀린 항목의
+    신뢰도 중앙값이 똑같이 0.65 로 나왔다. 정렬해도 걸러도 쓸모가 없었다.
+
+    실측 효과(정답 4편 피크 641개, 기준 적중률 42.4%):
+        arrival>=6  +30.0%p / laugh>=15 +26.2%p / debut +11.6%p
+        named -0.6%p (신호 없음) / type=join -0.5%p (신호 없음)
+    """
+    from modules.llm_prompt import evidence_confidence
+
+    dialogue = [{"text": "말"} for _ in range(12)]
+    strong = evidence_confidence(
+        {"arrival_count": 20, "laugh_count": 40, "debut": ["연리"],
+         "chat_volume": 300, "named": True},
+        dialogue, {})
+    weak = evidence_confidence(
+        {"arrival_count": 0, "laugh_count": 0, "chat_volume": 10, "named": True},
+        dialogue, {})
+
+    assert strong > weak + 0.2, (
+        f"강한 근거({strong})와 약한 근거({weak})가 충분히 안 갈린다")
+
+    # named 만 다른 두 피크는 같은 값이어야 한다. (측정상 신호가 없다)
+    base = {"arrival_count": 0, "laugh_count": 0, "chat_volume": 10}
+    assert (evidence_confidence({**base, "named": True}, dialogue, {})
+            == evidence_confidence({**base, "named": False}, dialogue, {})), \
+        "named 는 실측상 신호가 없다. 가중치를 주면 안 된다"
+
+
+def test_max_tokens_fits_reasoning_model():
+    """
+    회귀: max_tokens 가 900이라 추론형 모델의 답이 잘리던 문제. (2026-08-26)
+
+    기본 모델 openai/gpt-oss-20b 는 JSON 앞에 생각을 길게 쓴다. 한 구간에
+    1,333 토큰을 썼는데 한도가 900 이라 답을 뱉기 전에 잘렸고(finish=length),
+    파싱 실패 → 형식 재요청으로 이어졌다. 158구간 중 68%가 이 경로를 탔다.
+    호출 수가 두 배가 되어 느려지고, 재요청도 실패하면 그 구간은 사라진다.
+    """
+    import config
+    assert config.LLM_MAX_TOKENS >= 2000, (
+        f"max_tokens={config.LLM_MAX_TOKENS} 는 추론형 모델에 부족하다. "
+        "1,333 토큰을 쓴 실측 사례가 있다."
+    )
 
 
 def test_section_title_cannot_forge_markup():

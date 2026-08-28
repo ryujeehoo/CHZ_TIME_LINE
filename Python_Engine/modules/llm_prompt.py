@@ -449,37 +449,46 @@ def evidence_confidence(peak: dict | None, dialogue: list[dict] | None,
     peak = peak if isinstance(peak, dict) else {}
     score = 0.20                                    # 근거가 아무것도 없을 때의 바닥
 
-    has_voice = bool(dialogue)
-    if has_voice:
-        score += 0.25                               # 무슨 말을 했는지 안다
-        if len(dialogue) >= 10:
-            score += 0.05
-    speakers = hints.get("speakers")
-    speakers = speakers if isinstance(speakers, dict) else {}
-    if _as_int(speakers.get("count")) >= 2:
-        score += 0.10                               # 목소리가 둘 이상 = 손님
+    # 아래 가중치는 짐작이 아니라 실측입니다. (2026-08-26)
+    # 정답이 있는 영상 4편의 피크 641개를 놓고, 각 신호가 있을 때와 없을 때의
+    # '사람이 실제로 찍은 순간일 확률' 차이를 쟀습니다. (기준 적중률 42.4%)
+    #
+    #     arrival_count>=6   70.2% vs 40.2%   +30.0%p   ← 가장 센 신호
+    #     laugh_count>=15    44.8% vs 18.6%   +26.2%p
+    #     debut              53.8% vs 42.2%   +11.6%p
+    #     insiders 있음      51.5% vs 41.4%   +10.1%p
+    #     named              42.3% vs 42.9%    -0.6%p   ← 신호 없음
+    #     type=join          42.3% vs 42.8%    -0.5%p   ← 신호 없음
+    #
+    # 옛 공식은 이걸 거꾸로 쥐고 있었습니다. 아무 신호도 없는 named 에 +0.15 를
+    # 주고(피크의 72%가 여기 걸립니다) 가장 센 arrival 에는 +0.05 만 줬습니다.
+    # 게다가 has_voice 에 +0.25 를 줬는데, 이제는 모든 구간에 STT 결과가 있어서
+    # 상수나 마찬가지입니다. 그 결과 맞은 항목과 틀린 항목의 신뢰도 중앙값이
+    # 똑같이 0.65 로 나왔습니다. 즉 신뢰도가 아무것도 구분하지 못했습니다.
+    #
+    # 새 가중치로는 상위 구간 정밀도가 42.4% → 72.3% 로 갈립니다.
+    # 재검증: tools/diagnose_recall.py 와 같은 캐시로 다시 잴 수 있습니다.
+    if _as_int(peak.get("arrival_count")) >= config.ARRIVAL_MIN_COUNT:
+        score += 0.30                               # 등장 반응이 몰림
+    if _as_int(peak.get("laugh_count")) >= config.PEAK_LAUGH_THRESHOLD:
+        score += 0.25                               # 웃음이 터짐
     if peak.get("debut"):
-        score += 0.20                               # 매니저 첫 등장. 실측 적중률 높음
-    elif peak.get("named"):
-        score += 0.15                               # 사전에 있는 이름이 채팅에 나옴
-    elif _as_int(peak.get("arrival_count")) >= config.ARRIVAL_MIN_COUNT:
-        score += 0.05                               # 등장 반응만 있음 (약한 근거)
+        score += 0.15                               # 매니저/방송인 첫 등장
+    if hints.get("insider_chats") or peak.get("insiders"):
+        score += 0.10                               # 스트리머·매니저가 직접 채팅
+    if _as_int(peak.get("chat_volume")) >= 100:
+        score += 0.10                               # 채팅량 자체가 많음
+
+    # 아래 둘은 표본이 적어 효과를 따로 재지 못했습니다. 약하게만 반영합니다.
     candidates = hints.get("title_candidates")
     candidates = candidates if isinstance(candidates, list) else []
     if any(isinstance(c, dict) and c.get("kind") == "복붙밈" for c in candidates):
-        score += 0.15                               # 시청자가 이름 붙여준 장면
+        score += 0.05                               # 시청자가 이름 붙여준 장면
     if hints.get("verbal"):
-        score += 0.10                               # 말버릇 트리거가 시각까지 짚어줌
-    if hints.get("insider_chats"):
-        score += 0.05
-    try:
-        if float(peak.get("spike_ratio") or 0) >= 3.0:
-            score += 0.05
-    except (TypeError, ValueError):
-        pass
+        score += 0.05                               # 말버릇 트리거가 시각까지 짚어줌
 
     # 음성이 없으면 '무슨 일이 있었는지'는 결국 추측입니다. 상한을 둡니다.
-    if not has_voice:
+    if not dialogue:
         score = min(score, 0.55)
     return round(max(0.1, min(1.0, score)), 2)
 
