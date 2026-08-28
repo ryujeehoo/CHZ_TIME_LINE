@@ -142,10 +142,19 @@ def similarity(a: str, b: str) -> float:
     return len(ga & gb) / len(ga | gb)
 
 
+# 제목이 비슷하다고 지우는 건 '같은 사건을 두 번 뽑았을 때'만 옳습니다.
+# 몇 시간 떨어진 항목까지 제목만 보고 지우면 멀쩡한 정답이 날아갑니다.
+# 실측: 낚시 방송의 'vs 참치'와 'vs 거대 피라냐'는 4시간 떨어진 별개 사건인데
+#       서로를 지웠습니다. 사람이 쓴 정답 4편 366건을 그대로 통과시켜 보면
+#       전역 비교는 97.0%, 10분 창 비교는 97.5% 가 살아남습니다.
+TITLE_DUP_WINDOW_SEC = 600
+
+
 def dedupe_timeline(items: list[dict], min_gap_sec: int = 60,
-                    title_threshold: float = 0.72) -> list[dict]:
+                    title_threshold: float = 0.72,
+                    title_window_sec: int = TITLE_DUP_WINDOW_SEC) -> list[dict]:
     """
-    시간이 너무 가깝거나 제목이 거의 같은 항목을 제거합니다.
+    시간이 너무 가깝거나, 가까운 시간대에 제목이 거의 같은 항목을 제거합니다.
     (LLM이 인접 구간에서 같은 사건을 두 번 뽑는 경우 방어)
     """
     result: list[dict] = []
@@ -153,9 +162,12 @@ def dedupe_timeline(items: list[dict], min_gap_sec: int = 60,
         sec = hms_to_sec(item.get("time"))
         duplicated = False
         for kept in result:
-            if abs(hms_to_sec(kept.get("time")) - sec) < min_gap_sec:
+            gap = abs(hms_to_sec(kept.get("time")) - sec)
+            if gap < min_gap_sec:
                 duplicated = True
                 break
+            if gap > title_window_sec:
+                continue
             if similarity(kept.get("title", ""), item.get("title", "")) >= title_threshold:
                 duplicated = True
                 break

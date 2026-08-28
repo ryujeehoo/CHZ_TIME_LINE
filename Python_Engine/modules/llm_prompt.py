@@ -26,6 +26,9 @@ from modules.utils import (
     sec_to_hms,
 )
 
+# LLM 이 답한 시각이 말버릇 트리거에서 이만큼 안에 있으면 "근거를 보고 답했다"로 봅니다.
+_VERBAL_SNAP_SEC = 20
+
 SYSTEM_PROMPT = f"""너는 이 방송을 처음부터 끝까지 챙겨 본 시청자야.
 다시보기 댓글에 남길 타임라인 한 줄을 쓰는 중이야. 편집자도 기자도 아니야.
 
@@ -510,17 +513,7 @@ def sanitize_chapter(parsed: dict, peak: dict | None, hints: dict | None = None,
     if flags:
         print(f"[llm] 말투 경고 {flags} → {title}")
 
-    chapter_sec = hms_to_sec(parsed.get("time"))
-
-    if peak:
-        start = _as_int(peak.get("start_sec"))
-        end = _as_int(peak.get("end_sec"), start + config.CHUNK_DURATION_SEC)
-        if not (start <= chapter_sec <= end):
-            # 환각 시간. 말버릇 트리거가 잡힌 지점이 있으면 거기가 진짜 시작점입니다.
-            verbal = (hints or {}).get("verbal") or []
-            in_range = [v for v in verbal if start <= v.get("time_sec", -1) <= end]
-            chapter_sec = (_as_int(in_range[0].get("time_sec")) if in_range
-                           else _as_int(peak.get("peak_sec"), start))
+    chapter_sec, time_source, shift = _resolve_time(parsed, peak, hints)
 
     # LLM이 스스로 매긴 값은 못 믿습니다(실측: STT가 없어도 전부 0.8).
     # 근거로 계산한 값을 쓰되, LLM이 더 낮게 봤다면 그 겸손은 존중합니다.
@@ -539,7 +532,56 @@ def sanitize_chapter(parsed: dict, peak: dict | None, hints: dict | None = None,
         "chat_volume": _as_int(peak.get("chat_volume")) if peak else 0,
         "source": _title_source(title, hints),
         "style_flags": flags,
+        # 시각을 누가 정했는지 남깁니다. config.LLM_TIME_TRUST_RADIUS_SEC 를
+        # 바꿔가며 재실행할 때 이 두 필드로 효과를 잽니다.
+        "time_source": time_source,
+        "time_shift_sec": shift,
     }
+
+
+def _resolve_time(parsed: dict, peak: dict | None,
+                  hints: dict | None) -> tuple[int, str, int]:
+    """
+    항목의 최종 시각을 정합니다. 반환: (초, 근거, 피크로부터의 이동량)
+
+    ⚠️ LLM 이 답한 시각을 그대로 쓰면 안 됩니다.
+       정답 4편 실측에서 사람이 찍은 시각은 채팅 폭발 지점 바로 위에 있었습니다
+       (중앙값 -3.8초, 앞뒤 51:49). 되찾을 편차가 없는데 LLM 이 구간 안
+       아무데나 찍게 두면 재현율만 9%p 깎입니다. config 주석에 표가 있습니다.
+    """
+    claimed = hms_to_sec(parsed.get("time"))
+    if not peak:
+        return claimed, "llm", 0
+
+    start = _as_int(peak.get("start_sec"))
+    end = _as_int(peak.get("end_sec"), start + config.CHUNK_DURATION_SEC)
+    peak_sec = _as_int(peak.get("peak_sec"), start)
+
+    # 말버릇 트리거는 LLM 이 지어낸 게 아니라 우리 코드가 STT 에서 찾은 시각입니다.
+    verbal = [v for v in ((hints or {}).get("verbal") or [])
+              if isinstance(v, dict) and start <= _as_int(v.get("time_sec"), -1) <= end]
+
+    if not (start <= claimed <= end):
+        # 구간을 통째로 벗어난 환각. 트리거가 있으면 거기가 진짜 시작점입니다.
+        # (이 갈래는 기존 동작 그대로입니다. 아래 반경 규칙과 달리 측정 대상이
+        #  아니었으므로 근거 없이 바꾸지 않았습니다)
+        if verbal:
+            v_sec = _as_int(verbal[0].get("time_sec"))
+            return v_sec, "verbal", v_sec - peak_sec
+        return peak_sec, "peak", 0
+
+    # 구간 안이라도 LLM 이 근거 없이 옮긴 것일 수 있습니다.
+    # 트리거 바로 옆을 가리켰다면 지어낸 게 아니라 근거를 본 것이므로 존중합니다.
+    for v in verbal:
+        v_sec = _as_int(v.get("time_sec"))
+        if abs(claimed - v_sec) <= _VERBAL_SNAP_SEC:
+            return v_sec, "verbal", v_sec - peak_sec
+
+    radius = max(0, config.LLM_TIME_TRUST_RADIUS_SEC)
+    if radius and abs(claimed - peak_sec) <= radius:
+        return claimed, "llm", claimed - peak_sec
+
+    return peak_sec, "peak", 0
 
 
 def verify_api_key(api_key, provider: str = "nvidia",
