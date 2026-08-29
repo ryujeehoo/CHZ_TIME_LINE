@@ -1106,6 +1106,40 @@ def test_window_can_yield_multiple_events():
     assert len(legacy) == 1
 
 
+def test_peak_sec_anchors_to_minute_start():
+    """
+    회귀: peak_sec 은 '채팅이 터진 그 분의 시작'이어야 한다. (minute * 60)
+
+    시청자는 사건이 끝난 뒤에 웃는다. 그래서 ㅋㅋ 가 실제로 가장 몰린 지점을
+    기준으로 재면 사람이 찍은 시각이 25~31초 앞에 있다. 분의 시작을 쓰면
+    그만큼 자동으로 당겨져서 편차가 0초가 된다. (실측 중앙값 +0초)
+
+    이걸 '그 분의 채팅 최대 지점' 같은 걸로 바꾸면 상쇄가 깨져 30초쯤 뒤로
+    밀린다. 우연히 맞은 값이 아니라 보정 역할을 하고 있다.
+    """
+    chat = []
+    # 12분대에 채팅이 몰리되, 몰림의 무게중심은 분 후반부에 둔다.
+    for sec in range(700, 760):
+        chat.append({"minute": sec // 60, "sec": sec, "offset_ms": sec * 1000,
+                     "time": sec_to_hms(sec), "author": f"u{sec}",
+                     "content": "ㅋㅋㅋㅋ 미쳤다", "role": ""})
+    for minute in range(0, 30):
+        for i in range(3):
+            sec = minute * 60 + i
+            chat.append({"minute": minute, "sec": sec, "offset_ms": sec * 1000,
+                         "time": sec_to_hms(sec), "author": f"bg{sec}",
+                         "content": "ㅇㅇ", "role": ""})
+
+    peaks = analyze_chat_peaks(chat, 50, 1.0)
+    assert peaks, "피크가 하나도 안 잡혔다"
+    for peak in peaks:
+        assert peak["peak_sec"] % 60 == 0, (
+            f"peak_sec {peak['peak_sec']} 이 분 경계가 아니다. "
+            "ㅋㅋ 지연 상쇄가 깨진다 (worklog/15 참고)"
+        )
+        assert peak["peak_sec"] == peak["minute"] * 60
+
+
 def test_merge_gap_smaller_than_human_spacing():
     """
     회귀: 병합 간격이 재현율의 최대 병목이었다. (2026-08-26)
