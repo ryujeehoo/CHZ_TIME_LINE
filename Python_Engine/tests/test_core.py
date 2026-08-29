@@ -1037,14 +1037,73 @@ def test_generate_chapter_returns_item_without_network():
             "finish_reason": "stop"}]
     }
     try:
-        item = llm_prompt.generate_timeline_chapter(
+        items = llm_prompt.generate_timeline_chapter(
             "test-key", dialogue, chat, peak, "nvidia", None, {})
     finally:
         llm_prompt._post_with_retry = original
 
-    assert item is not None, "정상 응답인데 None 이 나왔다 (조립 단계에서 실패)"
-    assert item["title"] == "와 이거 거미게"
-    assert peak["start_sec"] <= item["time_sec"] <= peak["end_sec"]
+    assert items, "정상 응답인데 빈 목록이 나왔다 (조립 단계에서 실패)"
+    assert items[0]["title"] == "와 이거 거미게"
+    assert peak["start_sec"] <= items[0]["time_sec"] <= peak["end_sec"]
+
+
+def test_window_can_yield_multiple_events():
+    """
+    회귀: 4분 창 하나에서 항목을 하나만 뽑느라 재현율이 묶여 있던 문제.
+
+    실측(낚시방법 편): 정답 99개 중 79개가 이미 분석 창 안에 들어와 있는데
+    재현율은 60.6% 였다. 창 20개가 정답을 2~3개씩 품고 있었고, 창당 하나만
+    내보내느라 최대 21개를 못 냈다.
+
+    두 번째 항목은 피크(채팅 폭발)가 설명하지 못하는 사건이므로 시각을
+    피크로 끌어오면 안 된다. 그러면 첫 항목과 겹쳐 사라진다. STT 대사
+    시각에 맞추고, 대사로 뒷받침되지 않으면 버린다.
+
+    ⚠️ 기본값은 창당 1개다. 다중 추출은 재현율을 60.6% → 69.7% 로 올리지만
+    정밀도가 40.8% → 32.4% 로 떨어져 F1 이 48.8% → 44.2% 로 나빠졌다.
+    그래서 config.LLM_MAX_ITEMS_PER_WINDOW 뒤에 두고 껐다. 이 테스트는
+    그 기능 자체가 살아 있는지만 확인한다.
+    """
+    import config
+    from modules import llm_prompt
+
+    peak = {"start_sec": 5540, "end_sec": 5780, "peak_sec": 5605, "chat_volume": 120}
+    dialogue = [
+        {"time_sec": 5600, "text": "와 이거 거미게다"},
+        {"time_sec": 5700, "text": "아 복어한테 또 죽었어"},
+    ]
+    parsed = {"items": [
+        {"time": "01:33:25", "title": "거미게 등장", "type": "highlight"},
+        {"time": "01:35:00", "title": "복어한테 또 죽음", "type": "highlight"},
+    ]}
+
+    original = config.LLM_MAX_ITEMS_PER_WINDOW
+    try:
+        # 기본값(1)에서는 첫 항목만 나와야 한다
+        config.LLM_MAX_ITEMS_PER_WINDOW = 1
+        one = llm_prompt.sanitize_chapters(parsed, peak, {}, dialogue)
+        assert len(one) == 1, f"기본값은 창당 1개여야 한다: {one}"
+
+        config.LLM_MAX_ITEMS_PER_WINDOW = 3
+        items = llm_prompt.sanitize_chapters(parsed, peak, {}, dialogue)
+        assert len(items) == 2, f"두 사건이 다 나와야 한다: {items}"
+        assert items[0]["time_sec"] != items[1]["time_sec"], "시각이 겹치면 중복 제거에 사라진다"
+        assert items[1]["time_sec"] == 5700, "두 번째는 STT 대사 시각에 맞춰야 한다"
+
+        # 대사로 뒷받침되지 않는 두 번째 항목은 버린다
+        lonely = llm_prompt.sanitize_chapters(
+            {"items": [
+                {"time": "01:33:25", "title": "거미게 등장"},
+                {"time": "01:36:50", "title": "근거 없는 사건"},   # 대사가 없는 시각
+            ]}, peak, {}, dialogue)
+        assert len(lonely) == 1, f"근거 없는 항목은 버려야 한다: {lonely}"
+    finally:
+        config.LLM_MAX_ITEMS_PER_WINDOW = original
+
+    # 옛 형식(단일 객체)도 계속 받아야 한다
+    legacy = llm_prompt.sanitize_chapters(
+        {"time": "01:33:25", "title": "거미게 등장"}, peak, {}, dialogue)
+    assert len(legacy) == 1
 
 
 def test_merge_gap_smaller_than_human_spacing():

@@ -216,9 +216,10 @@ def _generate_titles(task_id, stt_results, chat_log, api_key, provider, model, c
             if cancelled():
                 break
             try:
-                chapter = future.result()
-                if chapter:
-                    timeline.append(chapter)
+                # 한 창에서 여러 항목이 나올 수 있습니다. (4분 안에 사건이 둘 이상)
+                chapters = future.result()
+                if chapters:
+                    timeline.extend(chapters)
             except llm_prompt.LLMError as exc:
                 store.log(task_id, f"LLM 오류: {exc}")
                 if "API 키" in str(exc):

@@ -155,12 +155,12 @@ def replay(video_no: str, truth_path: Path, whisper_model: str,
     dropped_by_llm: list[dict] = []
     done = 0
     with ThreadPoolExecutor(max_workers=max(1, config.LLM_CONCURRENCY)) as pool:
-        for peak, item in pool.map(work, usable):
+        for peak, items in pool.map(work, usable):
             done += 1
             if done % 20 == 0:
                 print(f"  ... {done}/{len(usable)}", flush=True)
-            if item:
-                raw.append(item)
+            if items:
+                raw.extend(items)
             else:
                 dropped_by_llm.append(peak)
 

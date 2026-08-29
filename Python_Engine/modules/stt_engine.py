@@ -357,12 +357,16 @@ class WhisperXEngine:
 
         progress("화자 분리 모델 로딩 중...", 0.08)
         try:
-            # whisperx 3.2+ 는 whisperx.diarize 로 이동했습니다. 둘 다 지원합니다.
-            pipeline_cls = getattr(getattr(whisperx, "diarize", None),
-                                   "DiarizationPipeline", None) \
-                or getattr(whisperx, "DiarizationPipeline", None)
+            # whisperx 3.2+ 는 whisperx.diarize 로 옮겼습니다. 둘 다 지원합니다.
+            #
+            # ⚠️ getattr(whisperx, "diarize") 로 찾으면 안 됩니다. 3.4.5 는
+            # __init__ 에서 하위 모듈을 끌어올리지 않아서, whisperx.diarize 가
+            # 분명히 존재하는데도 getattr 은 None 을 돌려줍니다. 그러면
+            # "DiarizationPipeline을 찾을 수 없습니다" 로 조용히 꺼집니다.
+            # 반드시 import 로 확인해야 합니다.
+            pipeline_cls = getattr(whisperx, "DiarizationPipeline", None)
             if pipeline_cls is None:
-                raise AttributeError("DiarizationPipeline을 찾을 수 없습니다")
+                from whisperx.diarize import DiarizationPipeline as pipeline_cls
             self.diarize_model = pipeline_cls(use_auth_token=config.HF_TOKEN,
                                               device=self.device)
         except Exception as exc:

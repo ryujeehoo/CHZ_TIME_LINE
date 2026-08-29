@@ -24,10 +24,49 @@ from modules.utils import (
     normalize_title,
     normalize_type,
     sec_to_hms,
+    similarity,
 )
 
 # LLM 이 답한 시각이 말버릇 트리거에서 이만큼 안에 있으면 "근거를 보고 답했다"로 봅니다.
 _VERBAL_SNAP_SEC = 20
+
+# 한 창에서 항목을 몇 개까지 뽑을지에 따라 지시를 바꿉니다.
+# 기본(1개)이 실측상 F1 이 가장 높습니다. config 주석에 표가 있습니다.
+#
+# ⚠️ 출력 형식도 같이 바꿔야 합니다. items 배열을 요구하는 것만으로도
+#    LLM 이 항목을 더 많이 뱉어서(147개 → 155개) F1 이 48.8% → 47.2% 로
+#    떨어졌습니다. 재현율은 60.6% 로 같았으니 순수하게 과잉 생산입니다.
+#    파싱은 두 형식을 다 받으므로(_as_item_list) 요구만 되돌리면 됩니다.
+if config.LLM_MAX_ITEMS_PER_WINDOW <= 1:
+    _MULTI_ITEM_RULE = """7. **이 구간에서 가장 중요한 사건 하나만 골라.**
+   여러 일이 있었어도 제일 기억에 남을 하나를 고르는 게 네 일이야."""
+    _EMPTY_RULE = '별 일 없이 잡담만 흐르면 title 을 빈 문자열("")로 줘. 억지로 만들지 마.'
+    _OUTPUT_FORMAT = """JSON 하나만. 코드펜스도 설명도 붙이지 마.
+{"time": "01:24:15", "title": "니니아 등장", "type": "join", "confidence": 0.6}
+{"time": "02:41:00", "title": "그게 뭔데", "type": "funny", "confidence": 0.8}"""
+    _REPAIR_FORMAT = ('{"time":"HH:MM:SS","title":"...",'
+                      '"type":"join|topic_change|highlight|funny|donation","confidence":0.0}')
+else:
+    _EMPTY_RULE = "별 일 없이 잡담만 흐르면 items 를 빈 배열([])로 줘. 억지로 만들지 마."
+    _OUTPUT_FORMAT = """JSON 하나만. 코드펜스도 설명도 붙이지 마. items 배열에 담아.
+{"items": [{"time": "01:24:15", "title": "니니아 등장", "type": "join", "confidence": 0.6}]}
+{"items": [{"time": "02:41:00", "title": "그게 뭔데", "type": "funny", "confidence": 0.8},
+           {"time": "02:43:30", "title": "복어한테 또 죽음", "type": "highlight", "confidence": 0.7}]}
+{"items": []}"""
+    _REPAIR_FORMAT = ("별개의 사건이 둘 이상이면 items 에 둘 다 넣어. 없으면 빈 배열.\n"
+                      '{"items":[{"time":"HH:MM:SS","title":"...",'
+                      '"type":"join|topic_change|highlight|funny|donation","confidence":0.0}]}')
+    _MULTI_ITEM_RULE = f"""7. **거의 모든 구간은 한 줄이면 충분해. 기본은 1개야.**
+   실제 사람 타임라인을 세어보면 4분 구간 8개 중 7개는 한 줄뿐이고,
+   두 줄이 되는 건 **8개 중 1개**야. 두 줄 세 줄을 남발하면 실패야.
+
+   두 번째를 적어도 되는 경우는 이것뿐이야:
+   · 앞의 사건과 **완전히 다른 일**이고 (같은 일의 다른 표현이면 안 돼)
+   · 두 시각이 **최소 1분 이상** 떨어져 있고 (사람 기준 중앙값 100초야)
+   · 그 사건이 STT 로그에 실제로 남아 있을 때
+
+   위 셋 중 하나라도 애매하면 **한 개만 적어.** 많아야 {config.LLM_MAX_ITEMS_PER_WINDOW}개야.
+   각 항목의 시각은 STT 로그에 실제로 있는 시각을 써."""
 
 SYSTEM_PROMPT = f"""너는 이 방송을 처음부터 끝까지 챙겨 본 시청자야.
 다시보기 댓글에 남길 타임라인 한 줄을 쓰는 중이야. 편집자도 기자도 아니야.
@@ -68,12 +107,12 @@ SYSTEM_PROMPT = f"""너는 이 방송을 처음부터 끝까지 챙겨 본 시�
 5. confidence 는 '자신 없을 때 낮추는 용도'로만 써. 높게 부르는 건 의미 없어 —
    최종 신뢰도는 기계가 근거(음성 유무·화자 수·이름 근거·밈)를 세어서 따로 계산해.
    네가 준 값은 상한으로만 쓰이니까, 추측이면 0.3 처럼 낮게 줘.
-6. 별 일 없이 잡담만 흐르면 title 을 빈 문자열("")로 줘. 억지로 만들지 마.
+6. {_EMPTY_RULE}
+
+{_MULTI_ITEM_RULE}
 
 [출력 형식]
-JSON 하나만. 코드펜스도 설명도 붙이지 마.
-{{"time": "01:24:15", "title": "니니아", "type": "join", "confidence": 0.6}}
-{{"time": "02:41:00", "title": "그게 뭔데", "type": "funny", "confidence": 0.8}}
+{_OUTPUT_FORMAT}
 """
 
 
@@ -369,10 +408,12 @@ def generate_timeline_chapter(api_key: str,
                               peak: dict | None = None,
                               provider: str = "nvidia",
                               model: str | None = None,
-                              hints: dict | None = None) -> dict | None:
+                              hints: dict | None = None) -> list[dict]:
     """
-    한 구간에 대한 타임라인 항목 1개를 생성합니다.
-    실패 시 None (전체 파이프라인은 계속 진행).
+    한 구간에 대한 타임라인 항목들을 생성합니다. (0~3개)
+
+    4분 창 하나에 사건이 둘 이상 들어 있는 일이 흔해서 목록을 돌려줍니다.
+    실패하면 빈 목록 (전체 파이프라인은 계속 진행).
     """
     pool = api_key if isinstance(api_key, KeyPool) else KeyPool(_as_key_list(api_key))
     provider_cfg = config.provider_config(provider)
@@ -400,7 +441,7 @@ def generate_timeline_chapter(api_key: str,
             {"role": "user", "content":
                 "위 분석의 결론만 JSON 한 줄로 다시 줘. 생각 과정도, 코드펜스도, 설명도 붙이지 마.\n"
                 "제목은 10자 안팎으로 짧게. '장면·순간·등장·하이라이트' 같은 설명체는 쓰지 마.\n"
-                '{"time":"HH:MM:SS","title":"...","type":"join|topic_change|highlight|funny|donation","confidence":0.0}'},
+                + _REPAIR_FORMAT},
         ]
         repair["temperature"] = 0.2
         try:
@@ -410,9 +451,65 @@ def generate_timeline_chapter(api_key: str,
             print(f"[llm] 재요청 실패: {exc}")
 
     if parsed is None:
-        return None
+        return []
 
-    return sanitize_chapter(parsed, peak, hints, dialogue_log)
+    return sanitize_chapters(parsed, peak, hints, dialogue_log)
+
+
+def _as_item_list(parsed: dict) -> list[dict]:
+    """
+    응답에서 항목 목록을 꺼냅니다.
+
+    items 배열이 정식 형식이지만, 모델이 예전처럼 단일 객체를 그대로 뱉는
+    경우도 흔합니다. 형식이 어긋났다고 그 구간을 통째로 버리면 손해라
+    둘 다 받아 줍니다.
+    """
+    items = parsed.get("items")
+    if isinstance(items, list):
+        return [i for i in items if isinstance(i, dict)]
+    if isinstance(items, dict):
+        return [items]
+    # 옛 형식: {"time": ..., "title": ...}
+    if parsed.get("title") is not None or parsed.get("time") is not None:
+        return [parsed]
+    return []
+
+
+def sanitize_chapters(parsed: dict, peak: dict | None, hints: dict | None = None,
+                      dialogue: list[dict] | None = None) -> list[dict]:
+    """
+    한 구간의 응답을 검증된 항목 목록으로 바꿉니다.
+
+    한 창(4분)에 사건이 둘 이상 들어 있는 일이 흔합니다. 실측: 정답 99개 중
+    79개가 이미 분석 창 안에 있는데 창당 하나만 뽑느라 재현율이 60.6% 에
+    묶여 있었습니다. 창 20개가 정답을 2~3개씩 품고 있었습니다.
+
+    시각 처리가 핵심입니다. 첫 항목은 채팅 폭발 지점에 고정하는 기존 규칙을
+    그대로 따르고(그게 가장 강한 근거입니다), **두 번째부터는 피크로 설명되지
+    않는 사건**이므로 STT 대사 시각을 근거로 삼습니다. 그러지 않으면 전부
+    같은 시각이 되어 중복 제거에 먹힙니다.
+    """
+    rows = _as_item_list(parsed)
+    if not rows:
+        return []
+
+    out: list[dict] = []
+    for index, row in enumerate(rows[:max(1, config.LLM_MAX_ITEMS_PER_WINDOW)]):
+        item = sanitize_chapter(row, peak, hints, dialogue,
+                                anchor_to_peak=(index == 0))
+        if item is None:
+            continue
+        # 같은 사건을 말만 바꿔 두 번 쓴 경우를 거릅니다.
+        #
+        # 60초를 기준으로 삼은 근거: 사람이 같은 창 안에 두 줄을 쓴 21쌍의
+        # 간격이 중앙값 100초였고, 60초 미만은 2쌍뿐이었습니다. 그보다 붙어
+        # 있으면 별개 사건이 아니라 같은 장면을 두 번 쓴 것으로 봅니다.
+        if any(abs(item["time_sec"] - kept["time_sec"]) < 60
+               or similarity(item["title"], kept["title"]) >= 0.6
+               for kept in out):
+            continue
+        out.append(item)
+    return out
 
 
 def _read_choice(data: dict) -> tuple[str, str]:
@@ -506,11 +603,16 @@ def _title_source(title: str, hints: dict | None) -> str:
 
 
 def sanitize_chapter(parsed: dict, peak: dict | None, hints: dict | None = None,
-                     dialogue: list[dict] | None = None) -> dict | None:
+                     dialogue: list[dict] | None = None,
+                     anchor_to_peak: bool = True) -> dict | None:
     """
     LLM 출력값을 검증/교정합니다.
       · 제목이 비면 버림
       · 시간이 분석 구간을 벗어나면 피크 시각으로 교정 (환각 방어)
+
+    anchor_to_peak=False 는 '한 창의 두 번째 이후 항목'을 뜻합니다.
+    피크(채팅 폭발)는 사건 하나만 설명하므로, 나머지 사건까지 거기로 끌어오면
+    전부 같은 시각이 되어 사라집니다. 그 경우엔 STT 대사 시각을 씁니다.
     """
     title = polish(normalize_title(parsed.get("title", "")))
     if not title or title in ("없음", "N/A", "-"):
@@ -522,7 +624,10 @@ def sanitize_chapter(parsed: dict, peak: dict | None, hints: dict | None = None,
     if flags:
         print(f"[llm] 말투 경고 {flags} → {title}")
 
-    chapter_sec, time_source, shift = _resolve_time(parsed, peak, hints)
+    chapter_sec, time_source, shift = _resolve_time(
+        parsed, peak, hints, dialogue, anchor_to_peak)
+    if chapter_sec < 0:
+        return None            # 대사로 뒷받침되지 않는 추가 항목
 
     # LLM이 스스로 매긴 값은 못 믿습니다(실측: STT가 없어도 전부 0.8).
     # 근거로 계산한 값을 쓰되, LLM이 더 낮게 봤다면 그 겸손은 존중합니다.
@@ -548,8 +653,32 @@ def sanitize_chapter(parsed: dict, peak: dict | None, hints: dict | None = None,
     }
 
 
-def _resolve_time(parsed: dict, peak: dict | None,
-                  hints: dict | None) -> tuple[int, str, int]:
+def _snap_to_dialogue(claimed: int, dialogue: list[dict] | None,
+                      start: int, end: int, window: int = 45) -> int | None:
+    """
+    LLM 이 답한 시각을 가장 가까운 STT 대사 시각으로 당깁니다.
+
+    두 번째 이후 항목은 피크로 설명되지 않으므로 근거가 STT 밖에 없습니다.
+    그렇다고 LLM 이 부른 초를 그대로 믿으면 환각을 그대로 받는 셈이라,
+    '실제로 그 근처에서 누가 말한 시각'으로 맞춥니다. 근처에 대사가 없으면
+    지어낸 것으로 보고 None 을 돌려줍니다.
+    """
+    if not dialogue:
+        return None
+    best, best_gap = None, window + 1
+    for line in dialogue:
+        sec = _as_int(line.get("time_sec"), -1)
+        if sec < start or sec > end:
+            continue
+        gap = abs(sec - claimed)
+        if gap < best_gap:
+            best, best_gap = sec, gap
+    return best
+
+
+def _resolve_time(parsed: dict, peak: dict | None, hints: dict | None,
+                  dialogue: list[dict] | None = None,
+                  anchor_to_peak: bool = True) -> tuple[int, str, int]:
     """
     항목의 최종 시각을 정합니다. 반환: (초, 근거, 피크로부터의 이동량)
 
@@ -557,6 +686,10 @@ def _resolve_time(parsed: dict, peak: dict | None,
        정답 4편 실측에서 사람이 찍은 시각은 채팅 폭발 지점 바로 위에 있었습니다
        (중앙값 -3.8초, 앞뒤 51:49). 되찾을 편차가 없는데 LLM 이 구간 안
        아무데나 찍게 두면 재현율만 9%p 깎입니다. config 주석에 표가 있습니다.
+
+    단 그 측정은 '한 창에서 한 항목'을 전제로 합니다. 두 번째 이후 항목은
+    애초에 피크가 설명하지 못하는 사건이라 같은 규칙을 적용할 수 없습니다.
+    (전부 피크로 끌어오면 시각이 겹쳐 중복 제거에 사라집니다)
     """
     claimed = hms_to_sec(parsed.get("time"))
     if not peak:
@@ -565,6 +698,14 @@ def _resolve_time(parsed: dict, peak: dict | None,
     start = _as_int(peak.get("start_sec"))
     end = _as_int(peak.get("end_sec"), start + config.CHUNK_DURATION_SEC)
     peak_sec = _as_int(peak.get("peak_sec"), start)
+
+    if not anchor_to_peak:
+        snapped = _snap_to_dialogue(claimed, dialogue, start, end)
+        if snapped is not None:
+            return snapped, "dialogue", snapped - peak_sec
+        # 대사로 뒷받침되지 않는 두 번째 항목은 근거가 없습니다.
+        # 피크로 끌어오면 첫 항목과 겹쳐 어차피 지워지므로 버립니다.
+        return -1, "unsupported", 0
 
     # 말버릇 트리거는 LLM 이 지어낸 게 아니라 우리 코드가 STT 에서 찾은 시각입니다.
     verbal = [v for v in ((hints or {}).get("verbal") or [])
