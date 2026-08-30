@@ -171,10 +171,20 @@ def compare(truth_path: Path, result_path: Path, tol: int) -> int:
     recall = len(matches) / len(truth)
     precision = len(matches) / len(result)
     f1 = 2 * recall * precision / (recall + precision) if (recall + precision) else 0.0
+    # 정답은 시청자 한 명이 손으로 쓴 것이라 "결과에만 있는 항목"이 곧 오답은 아닙니다.
+    # 실제로 오답으로 잡힌 것들을 열어보면 정답이 그냥 안 찍은 진짜 사건이 섞여 있습니다.
+    # (예: `추네 등장!!!`, 정답의 `레제`와 같은 사건인 `레이저제모`)
+    # 그래서 정밀도를 재현율과 동등하게 놓는 F1 은 이 작업의 목표와 어긋납니다.
+    # 재현율에 2배 가중을 준 F2 를 주 지표로 봅니다.
+    f2 = (5 * recall * precision / (4 * precision + recall)) if (recall + precision) else 0.0
+    ratio = len(result) / len(truth) if truth else 0.0
 
     print(f"\n  재현율 {recall*100:5.1f}%  ({len(matches)}/{len(truth)} 정답을 잡음)")
     print(f"  정밀도 {precision*100:5.1f}%  ({len(matches)}/{len(result)} 결과가 유효)")
-    print(f"  F1     {f1*100:5.1f}%")
+    print(f"  F1     {f1*100:5.1f}%  (정밀도를 동등하게 침 - 참고용)")
+    print(f"  F2     {f2*100:5.1f}%  ← 주 지표 (재현율 2배 가중)")
+    warn = "  ⚠ 과잉" if ratio > 2.5 else ""
+    print(f"  과잉배율 {ratio:4.2f}배  (결과 {len(result)} / 정답 {len(truth)}){warn}")
 
     if matches:
         gaps = [m[2] for m in matches]

@@ -142,6 +142,11 @@ def replay(video_no: str, truth_path: Path, whisper_model: str,
             "verbal": trigger_learner.find_verbal_triggers(dialogue),
             "arrival_count": peak.get("arrival_count", 0),
             "title_candidates": trigger_learner.extract_title_candidates(sliced),
+            # 파이프라인과 같은 맥락 블록을 줘야 재생 결과가 실제 실행과 비교됩니다.
+            "broadcast_title": (data.get("meta") or {}).get("title", ""),
+            "mood": trigger_learner.summarize_mood(
+                chat_crawler.chat_between(
+                    data["chat"], peak["start_sec"] - 600, peak["end_sec"] + 600)),
             "insider_chats": [
                 c for c in sliced
                 if c.get("role") in (trigger_learner.ROLE_STREAMER,

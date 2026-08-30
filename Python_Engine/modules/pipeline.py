@@ -127,7 +127,8 @@ def run_pipeline(task_id: str, vod_url: str, api_key: str,
         # ---------------------------------------------------- 4단계: LLM
         store.set_step(task_id, 4, "타임라인 소제목 생성 중...")
         timeline = _generate_titles(task_id, stt_results, chat_log, api_key,
-                                    provider, model, cancelled)
+                                    provider, model, cancelled,
+                                    meta.get("title", ""))
         guard()
 
         timeline = dedupe_timeline(timeline)
@@ -164,7 +165,8 @@ def run_pipeline(task_id: str, vod_url: str, api_key: str,
 
 
 # ==================================================================== 4단계 상세
-def _generate_titles(task_id, stt_results, chat_log, api_key, provider, model, cancelled):
+def _generate_titles(task_id, stt_results, chat_log, api_key, provider, model, cancelled,
+                     broadcast_title: str = ""):
     """
     구간별 LLM 호출. 네트워크 대기가 대부분이라 스레드로 병렬 처리합니다.
     (동시 호출 수는 config.LLM_CONCURRENCY 로 제한 — 무료 티어 rate limit 방어)
@@ -198,6 +200,12 @@ def _generate_titles(task_id, stt_results, chat_log, api_key, provider, model, c
             "title_candidates": trigger_learner.extract_title_candidates(sliced),
             # 스트리머/매니저가 직접 친 채팅은 드물어서(15시간에 100여 건)
             # 나왔다는 것 자체가 신호입니다.
+            # 4분 창 하나만 보면 맥락을 모릅니다. 방송 제목과 이 시간대 분위기를
+            # 같이 줘야 "(노래방) ..." 같은 괄호 맥락을 붙일 수 있습니다.
+            "broadcast_title": broadcast_title,
+            "mood": trigger_learner.summarize_mood(
+                chat_crawler.chat_between(
+                    chat_log, peak["start_sec"] - 600, peak["end_sec"] + 600)),
             "insider_chats": [
                 c for c in sliced
                 if c.get("role") in (trigger_learner.ROLE_STREAMER,

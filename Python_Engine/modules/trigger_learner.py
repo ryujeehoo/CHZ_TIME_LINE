@@ -382,6 +382,31 @@ def find_verbal_triggers(dialogue: list[dict], limit: int = 6) -> list[dict]:
     return hits[:limit]
 
 
+def summarize_mood(chat_window: list[dict], top: int = 8) -> str:
+    """
+    넓은 창(앞뒤 10분)의 채팅에서 자주 나온 낱말을 뽑아 '지금 뭐 하는 중인지'를
+    한 줄로 요약합니다.
+
+    4분 창 하나만 본 LLM 은 "진짜 김재중 외모는 말이안된다" 같은 채팅 한 줄을
+    무슨 상황인지도 모른 채 제목으로 올립니다. (실측 사례) 노래방 중이라는 걸
+    알려주면 "(노래방) ..." 처럼 맥락을 붙일 수 있습니다.
+
+    이름 추출(discover_names)과 달리 여기서는 걸러내지 않고 빈도만 봅니다.
+    맥락은 이름이 아니라 소재에서 나오기 때문입니다.
+    """
+    counts: dict[str, int] = {}
+    for chat in chat_window:
+        text = _normalize_message(chat.get("content") or chat.get("message") or "")
+        for token in set(_HANGUL_TOKEN.findall(text)):
+            if token in _STOPWORDS or len(token) < 2:
+                continue
+            counts[token] = counts.get(token, 0) + 1
+    # 한두 명만 친 말은 분위기가 아닙니다.
+    ranked = [(w, n) for w, n in counts.items() if n >= 3]
+    ranked.sort(key=lambda x: -x[1])
+    return ", ".join(w for w, _ in ranked[:top])
+
+
 def summarize_speakers(dialogue: list[dict]) -> dict:
     """
     화자 수는 합방 감지에 가장 확실한 신호입니다.

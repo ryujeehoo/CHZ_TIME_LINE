@@ -403,6 +403,18 @@ def _merge_adjacent(peaks: list[dict], gap: int) -> list[dict]:
     return merged
 
 
+def chat_between(chat_log: list[dict], start_sec: int, end_sec: int) -> list[dict]:
+    """
+    구간의 채팅을 '전부' 돌려줍니다. (샘플링 없음)
+
+    slice_chat_around 는 LLM 토큰을 아끼려고 220건으로 균등 샘플링하는데,
+    빈도 통계를 낼 때 그걸 쓰면 안 됩니다. 1,000여 건을 220건으로 줄이면
+    낱말 빈도가 3 미만으로 흩어져 분위기 요약이 통째로 비어버립니다.
+    (실측: 노래방 구간 1,012건 → 곡명이 잡히지만, 220건 샘플 → 빈 문자열)
+    """
+    return [c for c in chat_log if start_sec <= c["sec"] <= end_sec]
+
+
 def slice_chat_around(chat_log: list[dict], start_sec: int, end_sec: int,
                       limit: int = 220) -> list[dict]:
     """
