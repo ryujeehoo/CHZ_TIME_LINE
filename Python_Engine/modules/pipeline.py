@@ -137,8 +137,12 @@ def run_pipeline(task_id: str, vod_url: str, api_key: str,
         # 사람이 쓰는 타임라인은 평평하지 않습니다.
         #   【 섹션 】 아래에 본 항목, 손님 등장 뒤에는 '- ' 서브 항목이 붙습니다.
         timeline = timeline_group.attach_subitems(timeline)
-        sections = timeline_group.build_sections(timeline, api_key, provider, model,
-                                                 meta.get("title", ""))
+        # 섹션 제목("무슨 게임 중이었나")은 소제목만 봐서는 알 수 없습니다.
+        # 방송인이 실제로 한 말(STT)을 그대로 넘깁니다.
+        sections = timeline_group.build_sections(
+            timeline, api_key, provider, model,
+            stt_results=stt_results, vod_title=meta.get("title", ""),
+        )
         if sections:
             store.log(task_id, "구간 묶음: "
                                + " / ".join(s["title"] for s in sections))
@@ -180,11 +184,6 @@ def _generate_titles(task_id, stt_results, chat_log, api_key, provider, model, c
     timeline: list[dict] = []
     done = 0
 
-    # 이름이 몰렸다고 '등장'이 아닙니다. 방송 전체에서 그 이름이 어떻게 분포하는지
-    # 미리 재둬야 "내내 있던 사람"과 "방금 들어온 사람"을 가릅니다.
-    presence = trigger_learner.presence_profile(
-        chat_log, sorted(trigger_learner.active_aliases()))
-
     # 키를 여러 개 넣었으면 하나의 풀로 묶어 모든 스레드가 공유합니다.
     # ⚠️ 이름을 executor 와 겹치게 두면 안 됩니다. work() 가 클로저로 이 변수를 읽는데,
     #    with 문에서 같은 이름을 재바인딩하면 실행 시점에 executor 가 API 키 자리로
@@ -212,10 +211,6 @@ def _generate_titles(task_id, stt_results, chat_log, api_key, provider, model, c
             "mood": trigger_learner.summarize_mood(
                 chat_crawler.chat_between(
                     chat_log, peak["start_sec"] - 600, peak["end_sec"] + 600)),
-            "presence": [
-                trigger_learner.describe_presence(presence, name, peak["start_sec"])
-                for name in (peak.get("mentions") or [])
-            ],
             "insider_chats": [
                 c for c in sliced
                 if c.get("role") in (trigger_learner.ROLE_STREAMER,
