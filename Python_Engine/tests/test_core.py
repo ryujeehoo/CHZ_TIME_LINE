@@ -823,6 +823,59 @@ def test_attach_subitems_guards():
     assert attach_subitems([]) == []
 
 
+def test_section_prompt_gets_what_streamer_actually_said():
+    """
+    ⚠️ 이 테스트가 막는 것: 섹션 LLM 에게 소제목만 주고 구간 제목을 시키는 동작입니다.
+
+    소제목은 'ㅋㅋㅋ 대참사' 같은 10자짜리라 무슨 게임인지가 안 적혀 있습니다.
+    근거 없이 지으라고 시키면 못 만들거나 지어냅니다. 방송인이 한 말은
+    이미 STT 로 뽑아놓고 제목만 만들고 버리던 것입니다.
+    """
+    from modules.timeline_group import _build_listing, _speech_map
+
+    items = [{"time_sec": 600, "time": "0:10:00", "title": "ㅋㅋㅋ 대참사"},
+             {"time_sec": 4200, "time": "1:10:00", "title": "이거 왜 이래"}]
+    stt = {
+        600: {"peak": {}, "dialogue": [{"text": "자 래프트 시작할게요"},
+                                       {"text": "상어 온다 상어"}]},
+        4200: {"peak": {}, "dialogue": [{"text": "낚시대 어디 갔지"}]},
+    }
+    listing = _build_listing(items, _speech_map(stt))
+    assert "래프트" in listing, "방송인이 한 말이 프롬프트에 안 들어갔습니다"
+    assert "낚시대" in listing
+    assert "ㅋㅋㅋ 대참사" in listing, "소제목도 그대로 남아 있어야 합니다"
+
+    # STT 가 없으면(=예전 동작) 근거 줄이 아예 없습니다. 그 상태를 구분할 수 있어야 합니다.
+    assert "말:" not in _build_listing(items, {})
+
+
+def test_section_evidence_survives_broken_stt():
+    """STT 가 깨진 모양으로 와도 섹션 생성이 죽으면 안 됩니다."""
+    from modules.timeline_group import _speech_map
+
+    assert _speech_map(None) == {}
+    assert _speech_map({"x": None, 1: {"dialogue": None},
+                        2: {"dialogue": [{"text": None}, "문자열"]},
+                        3: {"dialogue": [{"text": "  "}]}}) == {}
+
+
+def test_section_coverage_counts_only_its_own_range():
+    """
+    ⚠️ 예전 버그: '시작 시각 이후의 모든 항목'을 세서 앞 섹션은 무조건 통과했습니다.
+    세야 하는 건 다음 섹션 전까지, 즉 그 섹션이 실제로 덮는 범위입니다.
+    """
+    from modules.timeline_group import _sanitize_sections
+
+    # 앞쪽에 항목 2개뿐인 구간 + 뒤쪽에 5개인 구간
+    items = [{"time_sec": s} for s in (0, 600, 3600, 4200, 4800, 5400, 6000)]
+    out = _sanitize_sections(
+        [{"start": "0:00:00", "title": "저챗"}, {"start": "1:00:00", "title": "래프트"}],
+        items)
+    titles = [s["title"] for s in out]
+    assert "래프트" in titles, "항목 5개짜리 구간이 탈락하면 안 됩니다"
+    assert "저챗" not in titles, "항목 2개짜리 구간이 통과하면 안 됩니다"
+
+
 def test_sections_reject_hallucinated_times():
     """LLM이 목록에 없는 시각을 주면 실제 항목으로 스냅해야 한다."""
     from modules.timeline_group import _sanitize_sections

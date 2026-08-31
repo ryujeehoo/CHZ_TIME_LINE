@@ -137,7 +137,12 @@ def run_pipeline(task_id: str, vod_url: str, api_key: str,
         # 사람이 쓰는 타임라인은 평평하지 않습니다.
         #   【 섹션 】 아래에 본 항목, 손님 등장 뒤에는 '- ' 서브 항목이 붙습니다.
         timeline = timeline_group.attach_subitems(timeline)
-        sections = timeline_group.build_sections(timeline, api_key, provider, model)
+        # 섹션 제목("무슨 게임 중이었나")은 소제목만 봐서는 알 수 없습니다.
+        # 방송인이 실제로 한 말(STT)을 그대로 넘깁니다.
+        sections = timeline_group.build_sections(
+            timeline, api_key, provider, model,
+            stt_results=stt_results, vod_title=meta.get("title", ""),
+        )
         if sections:
             store.log(task_id, "구간 묶음: "
                                + " / ".join(s["title"] for s in sections))
