@@ -133,6 +133,9 @@ def replay(video_no: str, truth_path: Path, whisper_model: str,
     from concurrent.futures import ThreadPoolExecutor
     key_pool = llm_prompt.KeyPool(llm_prompt._as_key_list(api_key))
 
+    _presence = trigger_learner.presence_profile(
+        data["chat"], sorted(trigger_learner.active_aliases()))
+
     def work(peak):
         dialogue = stt[str(peak["peak_sec"])]
         sliced = chat_crawler.slice_chat_around(
@@ -144,6 +147,10 @@ def replay(video_no: str, truth_path: Path, whisper_model: str,
             "title_candidates": trigger_learner.extract_title_candidates(sliced),
             # 파이프라인과 같은 맥락 블록을 줘야 재생 결과가 실제 실행과 비교됩니다.
             "broadcast_title": (data.get("meta") or {}).get("title", ""),
+            "presence": [
+                trigger_learner.describe_presence(_presence, name, peak["start_sec"])
+                for name in (peak.get("mentions") or [])
+            ],
             "mood": trigger_learner.summarize_mood(
                 chat_crawler.chat_between(
                     data["chat"], peak["start_sec"] - 600, peak["end_sec"] + 600)),

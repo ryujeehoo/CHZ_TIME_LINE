@@ -20,6 +20,7 @@ except Exception:
     pass
 
 import config
+from modules import llm_prompt, trigger_learner
 from modules.chat_crawler import _merge_adjacent, _parse_chat_item, analyze_chat_peaks, slice_chat_around
 from modules.llm_prompt import KeyPool, RateLimiter, sanitize_chapter
 from modules.trigger_learner import (
@@ -1406,6 +1407,35 @@ def main() -> int:
     print("=" * 66)
     return 1 if failed else 0
 
+
+
+def test_always_present_person_is_not_an_arrival():
+    """
+    13시간 합방에서 같은 사람이 열 번 등장할 수는 없습니다.
+    시청자는 사람이 들어올 때만 이름을 부르지 않고 말 걸 때도 부르는데,
+    그걸 등장으로 읽어서 232개 중 70개가 "누구 등장"이 된 적이 있습니다.
+    """
+    # 내내 있는 사람: 13시간 내내 10분마다 언급됩니다.
+    host = [{"sec": t, "content": "추네 뭐해"} for t in range(0, 48000, 600)]
+    # 중간에 잠깐 들른 사람: 두 시점에만 나옵니다.
+    guest = [{"sec": t, "content": "독케익 왔다"} for t in (20000, 20100)]
+    profile = trigger_learner.presence_profile(host + guest, ["추네", "독케익"])
+
+    assert profile["추네"]["always"] is True
+    assert profile["독케익"]["always"] is False
+
+    # 내내 있던 사람은 언제 물어도 '등장 아님'이어야 합니다.
+    assert "'등장'으로 쓰지 마" in trigger_learner.describe_presence(profile, "추네", 30000)
+    # 처음 나오는 시점은 진짜 등장일 수 있습니다.
+    assert "첫 언급" in trigger_learner.describe_presence(profile, "독케익", 19000)
+
+
+def test_output_example_does_not_teach_arrival_titles():
+    """
+    출력 형식 예시가 "니니아 등장"이면 모델이 그걸 그대로 베낍니다.
+    실제로 그 예시 하나 때문에 결과의 30%가 등장 항목이 됐습니다.
+    """
+    assert "등장" not in llm_prompt._OUTPUT_FORMAT
 
 if __name__ == "__main__":
     raise SystemExit(main())

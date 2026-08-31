@@ -30,6 +30,7 @@ from modules.utils import hms_to_sec, sec_to_hms
 SUB_MAX_GAP_SEC = 12 * 60      # 부모-자식 최대 시간차
 SUB_MAX_CHILDREN = 4           # 부모당 자식 최대 개수
 SECTION_MIN_ITEMS = 4          # 이보다 적은 묶음은 섹션으로 안 침
+SECTION_ATTEMPTS = 3           # 추론 모델이 JSON 없이 끝나는 날이 있어서 몇 번 더 물어봅니다
 SECTION_MIN_SPAN_SEC = 20 * 60
 
 
@@ -71,16 +72,29 @@ def attach_subitems(timeline: list[dict]) -> list[dict]:
 SECTION_PROMPT = """너는 방송 타임라인을 정리하는 시청자야.
 아래는 방송 하나의 타임라인 전체야. 크게 몇 덩어리로 나뉘는지 보고 구간 제목을 붙여.
 
+[이 채널의 실제 구조 — 정답 5편에서 관찰]
+거의 항상 이 순서야.
+    【 저챗 】 → 【 그날 한 게임/활동 】 → 【 후열 저챗 】
+게임을 두 번 하거나 중간에 다른 걸 끼우면 그만큼 늘어나. 저챗이 여러 번 나와도 돼.
+실제 예:
+    저챗 / 호그와트 기숙사 배정하기 / SCP – Containment Breach / 후열 저챗
+    저챗 / 콜 오브 듀티: 모던 워페어 4 / 바디캠 / 콜 오브 듀티: 모던 워페어 4 / 저챗
+    다양한 동작 프리셋 알아보기 / 친구들에게 디코/전화 / 래프트
+
 [규칙]
-· 방송이 '한 가지 활동'에 오래 몰두한 구간만 묶어. 보통 2~4개야.
-· 20분도 안 되는 짧은 구간은 묶지 마.
-· 제목은 짧게. 【 】 안에 들어갈 말이야.
-  예: 친구들에게 디코/전화 · 래프트 · 다양한 동작 프리셋 알아보기
-· 필요하면 note 에 짧은 덧말을 달아도 돼. (예: "※후방주의", "w. 유봄냥, 해블린")
+· 개수는 3~7개. (정답 5편이 3·4·4·4·7 이었어)
+· 한 구간은 **최소 20분 이상** 이어야 해. 그보다 짧으면 묶지 마.
+· 제목은 그 시간에 **뭘 하고 있었는지**. 게임이면 게임 이름을 그대로 써.
+· 방송 제목에 활동이 나열돼 있으면 그게 제일 확실한 근거야.
+· 필요하면 note 에 짧은 덧말. (예: "※후방주의", "w. 유봄냥, 해블린")
 · 전부 다 묶을 필요 없어. 어디에도 안 속하는 항목은 그냥 두면 돼.
 · start 는 반드시 아래 목록에 실제로 있는 시각이어야 해.
 · '하이라이트 모음', '재밌는 구간' 같은 뭉뚱그린 제목은 쓰지 마.
   뭘 하고 있었는지가 안 보이면 차라리 묶지 마.
+
+[중요]
+항목을 하나하나 훑으면서 생각을 길게 쓰지 마. 시각과 소재가 확 바뀌는 지점만
+찾아서 바로 JSON 을 내. 목록이 길어도 경계는 몇 개뿐이야.
 
 [출력 형식]
 JSON 하나만. 코드펜스도 설명도 붙이지 마.
@@ -89,7 +103,7 @@ JSON 하나만. 코드펜스도 설명도 붙이지 마.
 
 
 def build_sections(timeline: list[dict], api_key, provider: str = "nvidia",
-                   model: str | None = None) -> list[dict]:
+                   model: str | None = None, broadcast_title: str = "") -> list[dict]:
     """
     완성된 타임라인을 한 번 훑어 섹션 경계를 뽑습니다. LLM 호출 1회.
     실패하면 빈 목록을 돌려주고, 호출부는 섹션 없이 진행합니다.
@@ -113,19 +127,25 @@ def build_sections(timeline: list[dict], api_key, provider: str = "nvidia",
             {"role": "user", "content": listing},
         ],
         "temperature": 0.3,
-        "max_tokens": config.LLM_MAX_TOKENS,
+        "max_tokens": config.LLM_SECTION_MAX_TOKENS,
         "stream": False,
     }
 
-    try:
-        data = llm_prompt._post_with_retry(provider_cfg["url"], pool, payload)
-        text, _ = llm_prompt._read_choice(data)
-        parsed = json.loads(json.dumps(_extract(text)))  # 형태 고정
-    except Exception as exc:
-        print(f"[section] 섹션 생성 실패(무시하고 진행): {exc}")
-        return []
-
-    return _sanitize_sections(parsed, items)
+    # 추론 모델은 같은 입력에도 어떤 날은 사고 과정만 쓰다가 끝납니다.
+    # 영상 하나에 한 번뿐인 호출이라 몇 번 더 물어보는 편이 쌉니다.
+    # (2026-09-01 실측: 같은 목록으로 1회차 0개 / 2회차 7개)
+    for attempt in range(SECTION_ATTEMPTS):
+        try:
+            data = llm_prompt._post_with_retry(provider_cfg["url"], pool, payload)
+            text, finish = llm_prompt._read_choice(data)
+            sections = _sanitize_sections(_extract(text), items)
+            if sections:
+                return sections
+            print(f"[section] {attempt + 1}회차 빈 결과 (finish={finish})")
+        except Exception as exc:
+            print(f"[section] {attempt + 1}회차 실패: {exc}")
+    print("[section] 섹션 없이 진행합니다.")
+    return []
 
 
 # 섹션 제목은 LLM이 자유롭게 쓴 글자가 그대로 사용자 클립보드로 갑니다.

@@ -13,7 +13,7 @@ const DEFAULTS = {
   engineUrl: 'http://127.0.0.1:8000',
   llmProvider: 'nvidia',
   llmModel: '',          // 비우면 엔진의 기본 모델 사용
-  maxPeaks: 25,
+  maxPeaks: 400,
   sensitivity: 1.0,
   chunkLead: 60,         // 피크 이전 여유(초)
   chunkDuration: 240,    // 구간 분석 길이(초)

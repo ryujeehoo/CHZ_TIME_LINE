@@ -42,14 +42,14 @@ if config.LLM_MAX_ITEMS_PER_WINDOW <= 1:
    여러 일이 있었어도 제일 기억에 남을 하나를 고르는 게 네 일이야."""
     _EMPTY_RULE = '별 일 없이 잡담만 흐르면 title 을 빈 문자열("")로 줘. 억지로 만들지 마.'
     _OUTPUT_FORMAT = """JSON 하나만. 코드펜스도 설명도 붙이지 마.
-{"time": "01:24:15", "title": "니니아 등장", "type": "join", "confidence": 0.6}
-{"time": "02:41:00", "title": "그게 뭔데", "type": "funny", "confidence": 0.8}"""
+{"time": "02:41:00", "title": "그게 뭔데", "type": "funny", "confidence": 0.8}
+{"time": "01:24:15", "title": "복어한테 또 죽음", "type": "highlight", "confidence": 0.7}"""
     _REPAIR_FORMAT = ('{"time":"HH:MM:SS","title":"...",'
                       '"type":"join|topic_change|highlight|funny|donation","confidence":0.0}')
 else:
     _EMPTY_RULE = "별 일 없이 잡담만 흐르면 items 를 빈 배열([])로 줘. 억지로 만들지 마."
     _OUTPUT_FORMAT = """JSON 하나만. 코드펜스도 설명도 붙이지 마. items 배열에 담아.
-{"items": [{"time": "01:24:15", "title": "니니아 등장", "type": "join", "confidence": 0.6}]}
+{"items": [{"time": "01:24:15", "title": "복어한테 또 죽음", "type": "highlight", "confidence": 0.7}]}
 {"items": [{"time": "02:41:00", "title": "그게 뭔데", "type": "funny", "confidence": 0.8},
            {"time": "02:43:30", "title": "복어한테 또 죽음", "type": "highlight", "confidence": 0.7}]}
 {"items": []}"""
@@ -98,6 +98,15 @@ SYSTEM_PROMPT = f"""너는 이 방송을 처음부터 끝까지 챙겨 본 시�
 · 누군지 끝내 모르겠으면 이름 대신 그 순간의 반응을 그대로 써.
   → "누구세요?"  "어? 목소리"  "새 손님"
   틀린 이름을 넣느니 이게 백 배 나아.
+
+[등장(join) 으로 쓸 자격]
+· 시청자는 사람이 **들어올 때만** 이름을 부르지 않아. 말 걸 때도 부르고,
+  그 사람 얘기를 할 때도 불러. 이름이 몰렸다고 등장이 아니야.
+· [맥락] 블록의 '이 구간에 언급된 사람' 판정을 반드시 따라.
+  "내내 있는 사람" 이라고 적혀 있으면 그 사람으로 등장 항목을 만들지 마.
+  대신 그 사람이 **뭘 했는지**를 써.  "만디 등장" ❌ → "만디 프로판 터뜨림" ⭕
+· 진짜 등장은 드물어. 13시간 합방에서 같은 사람이 열 번 등장할 수는 없어.
+  (실측: 자동 생성 232개 중 70개가 "누구 등장" 이었고 그 중 11개는 방송인 본인이었다)
 
 [해야 할 일]
 1. 이 구간에서 실제로 무슨 일이 있었는지 파악해.
@@ -301,7 +310,8 @@ def format_data_for_llm(dialogue_log: list[dict], chat_log: list[dict],
     """LLM이 읽기 좋게 STT와 채팅을 텍스트로 포장합니다."""
     lines: list[str] = []
 
-    if hints and (hints.get("broadcast_title") or hints.get("mood")):
+    if hints and (hints.get("broadcast_title") or hints.get("mood")
+                  or hints.get("presence")):
         # 4분 창 하나만 보면 "김재중 외모 어쩌구" 같은 채팅을 무슨 상황인지도 모르고
         # 그대로 옮겨 적습니다. 방송 전체가 뭐 하는 방송인지와 이 시간대 분위기를
         # 알려줘야 (노래방) 같은 맥락을 붙일 수 있습니다.
@@ -310,6 +320,8 @@ def format_data_for_llm(dialogue_log: list[dict], chat_log: list[dict],
             lines.append(f"- 방송 제목: {hints['broadcast_title']}")
         if hints.get("mood"):
             lines.append(f"- 이 시간대(앞뒤 10분) 채팅에 자주 나온 말: {hints['mood']}")
+        for note in hints.get("presence") or []:
+            lines.append(f"- 이 구간에 언급된 사람 — {note}")
         lines.append("- 이 구간이 그 중 어느 대목인지 추론해서 필요하면 (맥락) 으로 붙여.")
         lines.append("")
 

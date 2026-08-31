@@ -382,6 +382,60 @@ def find_verbal_triggers(dialogue: list[dict], limit: int = 6) -> list[dict]:
     return hits[:limit]
 
 
+_PRESENCE_BUCKET_SEC = 600
+_PRESENCE_ALWAYS_RATIO = 0.45      # 방송의 이만큼에 이름이 뜨면 '내내 있는 사람'
+_PRESENCE_GAP_SEC = 1800           # 이만큼 조용했다가 다시 나오면 '진짜 재등장'
+
+
+def presence_profile(chat_log: list[dict], names: list[str]) -> dict:
+    """
+    이름별로 '방송 내내 있었는지' vs '어느 순간 나타났는지'를 잽니다.
+
+    시청자는 사람이 들어올 때만 이름을 부르지 않습니다. 말 걸 때도 부릅니다.
+    그래서 이름이 몰린 것만 보고 '등장'이라고 쓰면 13시간 합방에서 같은 사람이
+    열 번 넘게 등장합니다. (실측: 232개 중 70개(30%)가 "누구 등장"이었고
+    그중 방송인 본인 "추네 등장"이 11개였습니다)
+
+    구분 기준은 '누구냐'가 아니라 '직전에도 있었냐'입니다. 방송인 본인만
+    막아도 안 됩니다 - 13시간 내내 있는 합방 게스트가 같은 문제를 냅니다.
+    (실측 분포율: 추네 82.7% · 만디 58.0% · 니아 50.6% · 독케익 23.5%)
+    """
+    if not chat_log:
+        return {}
+    duration = max(c.get("sec", 0) for c in chat_log) or 1
+    total_buckets = duration // _PRESENCE_BUCKET_SEC + 1
+    profile: dict[str, dict] = {}
+    for name in names:
+        seen = sorted({c["sec"] for c in chat_log
+                       if name in (c.get("content") or c.get("message") or "")})
+        if not seen:
+            continue
+        buckets = {t // _PRESENCE_BUCKET_SEC for t in seen}
+        profile[name] = {
+            "times": seen,
+            "ratio": len(buckets) / total_buckets,
+            "always": len(buckets) / total_buckets >= _PRESENCE_ALWAYS_RATIO,
+        }
+    return profile
+
+
+def describe_presence(profile: dict, name: str, window_start_sec: int) -> str:
+    """이 구간에서 그 이름을 '등장'으로 써도 되는지 한 줄로 설명합니다."""
+    info = profile.get(name)
+    if not info:
+        return f"{name}: 이 방송에서 처음 보는 이름"
+    if info["always"]:
+        return (f"{name}: 방송의 {info['ratio']*100:.0f}% 에 계속 나옴 "
+                f"— 내내 있는 사람이야. '등장'으로 쓰지 마")
+    before = [t for t in info["times"] if t < window_start_sec]
+    if not before:
+        return f"{name}: 여기가 이 방송 첫 언급 — 진짜 등장일 수 있음"
+    gap = window_start_sec - before[-1]
+    if gap >= _PRESENCE_GAP_SEC:
+        return f"{name}: {gap//60}분 만에 다시 나옴 — 재등장일 수 있음"
+    return f"{name}: {gap//60}분 전에도 있었음 — '등장'이 아니라 그냥 부른 거야"
+
+
 def summarize_mood(chat_window: list[dict], top: int = 8) -> str:
     """
     넓은 창(앞뒤 10분)의 채팅에서 자주 나온 낱말을 뽑아 '지금 뭐 하는 중인지'를

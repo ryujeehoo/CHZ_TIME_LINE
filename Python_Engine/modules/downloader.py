@@ -26,6 +26,7 @@ sourceURL이 없는 Initialization을 처리하지 못해 KeyError('sourceURL')�
 """
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import xml.etree.ElementTree as ET
@@ -94,6 +95,72 @@ def _find_chzzk_audio_base_url(video_no: str) -> str | None:
                 best_bandwidth = bandwidth
                 best_base_url = base_url_el.text
     return best_base_url
+
+
+def _find_chzzk_rewind_hls(video_no: str) -> str | None:
+    """
+    아직 VOD 변환이 안 끝난 방송(vodStatus=UPLOAD)의 HLS 주소를 찾습니다.
+
+    방송이 끝난 직후에는 inKey 가 null 이라 일반 재생 경로가 막힙니다.
+    (v3 videos API 의 vodStatus 가 ABR_HLS 로 바뀌어야 열립니다)
+    그동안 웹 플레이어는 liveRewindPlaybackJson 안의 '라이브 되감기' HLS 로
+    재생합니다. 여기에 vod_playlist.m3u8 주소가 서명 토큰과 함께 들어 있습니다.
+
+    ⚠️ 이 주소는 서명 만료(hdnts 의 exp)가 있어서 하루 정도 지나면 죽습니다.
+       캐시하지 말고 쓸 때마다 새로 받아야 합니다.
+    """
+    resp = requests.get(f"{config.CHZZK_API_BASE}/service/v3/videos/{video_no}",
+                        headers=build_headers(), timeout=15)
+    resp.raise_for_status()
+    content = (resp.json() or {}).get("content") or {}
+    raw = content.get("liveRewindPlaybackJson")
+    if not raw:
+        return None
+    try:
+        playback = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    for media in playback.get("media") or []:
+        path = media.get("path") or ""
+        if ".m3u8" in path:
+            return path
+    return None
+
+
+def _download_chzzk_rewind(video_no: str, out_path: Path,
+                           progress: ProgressFn, should_cancel: Callable[[], bool]) -> bool:
+    """
+    라이브 되감기 HLS 를 ffmpeg 로 바로 wav 로 만듭니다.
+
+    DASH 경로와 달리 '파일 하나'가 아니라 세그먼트 재생목록이라, 받아서 변환하는
+    두 단계로 나눌 게 없습니다. ffmpeg 가 m3u8 을 그대로 읽습니다.
+    (영상 스트림에서 NAL 경고가 쏟아지는데 -vn 이라 무관합니다)
+    """
+    try:
+        url = _find_chzzk_rewind_hls(video_no)
+    except Exception:
+        return False
+    if not url:
+        return False
+
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        return False
+
+    progress("오디오 받는 중... (변환 전 방송이라 되감기 경로로 받습니다)", 0.05)
+    try:
+        proc = subprocess.run(
+            [ffmpeg, "-y", "-i", url, "-vn", "-ar", "16000", "-ac", "1", str(out_path)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=7200, creationflags=_no_window_flag(),
+        )
+    except Exception:
+        out_path.unlink(missing_ok=True)
+        return False
+    if proc.returncode != 0:
+        out_path.unlink(missing_ok=True)
+        return False
+    return out_path.exists() and out_path.stat().st_size > 1024
 
 
 def _download_chzzk_direct(video_no: str, out_path: Path,
@@ -186,6 +253,12 @@ def download_audio(vod_url: str,
         return str(target)
 
     progress("오디오 다운로드 준비 중...", 0.0)
+    # 방송이 갓 끝나 아직 VOD 변환 중이면 일반 경로가 막힙니다. 되감기 HLS 로 받습니다.
+    if _download_chzzk_rewind(video_no, target, progress, should_cancel):
+        size_mb = target.stat().st_size / 1024 / 1024
+        progress(f"오디오 준비 완료 ({size_mb:,.0f}MB)", 1.0)
+        return str(target)
+
     if _download_chzzk_direct(video_no, target, progress, should_cancel):
         size_mb = target.stat().st_size / 1024 / 1024
         progress(f"오디오 준비 완료 ({size_mb:,.0f}MB)", 1.0)

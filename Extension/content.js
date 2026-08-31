@@ -245,8 +245,8 @@
             <div class="set-group">
               <h4>🎯 분석</h4>
               <label class="set-row range">
-                <span>최대 타임라인 <b data-el="v-maxPeaks">25</b>개</span>
-                <input type="range" data-set="maxPeaks" min="5" max="200" step="5">
+                <span>최대 타임라인 <b data-el="v-maxPeaks">400</b>개</span>
+                <input type="range" data-set="maxPeaks" min="25" max="400" step="25">
               </label>
               <label class="set-row range">
                 <span>탐지 민감도 <b data-el="v-sensitivity">보통</b></span>
@@ -736,7 +736,7 @@
   async function resetAllSettings() {
     await send('saveSettings', {
       values: {
-        llmProvider: 'nvidia', llmModel: '', maxPeaks: 25, sensitivity: 1.0,
+        llmProvider: 'nvidia', llmModel: '', maxPeaks: 400, sensitivity: 1.0,
         chunkLead: 60, chunkDuration: 240, whisperModel: '', panelOpacity: 1,
         engineUrl: 'http://127.0.0.1:8000',
       },

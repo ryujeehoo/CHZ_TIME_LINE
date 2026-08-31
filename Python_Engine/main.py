@@ -66,7 +66,7 @@ class ExtractRequest(BaseModel):
     model: str | None = Field(None, description="모델 이름 직접 지정 (선택)")
     # 실측: 15.8시간 VOD에서 25개면 사람이 찍은 73개 중 19%만 잡습니다.
     # 150개까지 올리면 74%. STT 시간과의 교환이라 사용자가 고르게 합니다.
-    max_peaks: int | None = Field(None, ge=1, le=200, description="최대 타임라인 개수")
+    max_peaks: int | None = Field(None, ge=1, le=400, description="최대 타임라인 개수")
     sensitivity: float = Field(1.0, ge=0.3, le=3.0, description="탐지 민감도 (높을수록 많이 잡음)")
     chunk_lead: int | None = Field(None, ge=0, le=600, description="피크 이전 여유 시간(초)")
     chunk_duration: int | None = Field(None, ge=30, le=900, description="구간 분석 길이(초)")
