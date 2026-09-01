@@ -142,6 +142,7 @@ def run_pipeline(task_id: str, vod_url: str, api_key: str,
         sections = timeline_group.build_sections(
             timeline, api_key, provider, model,
             stt_results=stt_results, vod_title=meta.get("title", ""),
+            chat_log=chat_log,
         )
         if sections:
             store.log(task_id, "구간 묶음: "

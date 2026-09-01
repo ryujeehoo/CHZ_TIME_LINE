@@ -20,7 +20,9 @@ timeline_group.py - 평평한 타임라인을 사람이 쓰는 2단 구조로 �
 from __future__ import annotations
 
 import json
+import math
 import re
+from collections import Counter
 
 import config
 from modules.title_style import polish
@@ -88,8 +90,17 @@ SECTION_PROMPT = """너는 방송 타임라인을 정리하는 시청자야.
 각 줄은 이렇게 생겼어.
   1:49:52  해블린, 연리 / ㅠㅠㅠㅠ
       말: 야 디코 들어와봐 어 연리 왔네 자 그럼 이제 시작할까
-'말:' 은 그 시각에 방송인이 실제로 한 말이야. **구간 제목은 이걸 근거로 지어.**
-소제목만 보고 게임 이름을 지어내지 마.
+      채팅: 노움, 강도단, 미니맵, 프레임
+'말:' 은 그 시각에 방송인이 실제로 한 말이야.
+'채팅:' 은 그 무렵 시청자들이 유독 많이 친 낱말이야.
+**구간 제목은 이 둘을 근거로 지어. 소제목만 보고 게임 이름을 지어내지 마.**
+
+게임 이름은 '채팅:' 쪽이 정확해. 방송인은 게임 이름을 잘 안 부르는데
+시청자는 정확히 치거든. 위 예시라면 제목은 '노움 강도단' 이지
+'사악한 노움 전투' 가 아니야. 들리는 말로 짓지 말고 채팅이 부르는 이름을 써.
+채팅이 줄임말을 쓰면 정식 이름으로 펴 줘. (데바데 → 데드 바이 데이라이트)
+'채팅:' 에는 그 구간과 상관없는 낱말도 섞여 있어. 전부 쓰라는 게 아니라
+게임·활동 이름으로 보이는 것만 골라 써.
 
 [무슨 구간인지 판단하는 법]
 · 게임을 하고 있으면 → 그 게임 이름 (예: 래프트 · 데드 바이 데이라이트)
@@ -160,16 +171,91 @@ def _speech_map(stt_results: dict | None) -> dict[int, str]:
     return speech
 
 
-def _build_listing(items: list[dict], speech: dict[int, str]) -> str:
-    """항목 목록에 '방송인이 한 말'을 끼워 넣습니다. 길이가 터지지 않게 솎습니다."""
+_WORD = re.compile(r"[0-9a-zA-Z가-힣]{2,}")
+_DIGITS = re.compile(r"^\d+$")
+TOPIC_BUCKET_SEC = 600         # 화제어를 세는 통
+TOPIC_WINDOW_SEC = 60 * 60     # 한 자리에서 훑는 범위 (아래 실측표)
+TOPIC_TOP_K = 20               # 자리마다 보여줄 낱말 수
+TOPIC_MIN_COUNT = 5
+
+
+def _topic_index(chat_log: list[dict] | None):
+    """
+    10분 통마다 '어떤 낱말이 몇 번 나왔나'를 세어 둡니다.
+
+    통을 세는 이유는 흔한 말을 자동으로 걸러내기 위해서입니다. 'ㅋㅋ' 나 이모티콘은
+    모든 통에 나오니 점수가 0 에 수렴하고, 게임 이름처럼 특정 시간대에만 몰리는
+    낱말이 올라옵니다. (고전적인 tf-idf 입니다)
+    """
+    buckets: dict[int, Counter] = {}
+    for chat in chat_log or []:
+        if not isinstance(chat, dict):
+            continue
+        try:
+            bucket = int(chat.get("sec") or 0) // TOPIC_BUCKET_SEC
+        except (TypeError, ValueError):
+            continue
+        # 한 사람이 같은 말을 도배해도 한 줄은 한 번으로 셉니다.
+        buckets.setdefault(bucket, Counter()).update(
+            w for w in set(_WORD.findall(str(chat.get("content", ""))))
+            if not _DIGITS.match(w))
+    doc_freq: Counter = Counter()
+    for counter in buckets.values():
+        doc_freq.update(counter.keys())
+    return buckets, doc_freq, max(1, len(buckets))
+
+
+def _topic_words(index, center_sec: int) -> list[str]:
+    """그 시각 언저리에서 시청자들이 유독 많이 친 낱말."""
+    buckets, doc_freq, total = index
+    if not buckets:
+        return []
+    half = TOPIC_WINDOW_SEC // 2
+    window: Counter = Counter()
+    for bucket in range((center_sec - half) // TOPIC_BUCKET_SEC,
+                        (center_sec + half) // TOPIC_BUCKET_SEC + 1):
+        window.update(buckets.get(bucket, {}))
+    scored = [(w, count * math.log(total / doc_freq[w]))
+              for w, count in window.items()
+              if count >= TOPIC_MIN_COUNT and doc_freq[w] < total]
+    scored.sort(key=lambda x: -x[1])
+    return [w for w, _ in scored[:TOPIC_TOP_K]]
+
+
+def _build_listing(items: list[dict], speech: dict[int, str],
+                   chat_log: list[dict] | None = None) -> str:
+    """
+    항목 목록에 근거를 끼워 넣습니다. 길이가 터지지 않게 솎습니다.
+
+    근거는 두 가지입니다.
+      말:   방송인이 한 말 (STT)
+      채팅: 그 무렵 시청자들이 유독 많이 친 낱말
+
+    ⚠️ 채팅을 넣는 이유. STT 만 주면 LLM 이 '들리는 말'로 이름을 짓습니다.
+       실제로 `노움 강도단` 을 '사악한 노움 전투', `엑스컴 2` 를
+       '트럼프 보이스 모드 & 클린봇' 이라고 불렀습니다. 그런데 시청자는
+       게임 이름을 정확히 칩니다 — 그 두 구간의 채팅에 '노움' 70번,
+       '엑스컴' 23번이 있었습니다.
+
+       정답 6편(활동 구간 15개)으로 잰 회수율:
+           집계창 30분 47% · 60분 53% · 90분 53%
+       천장이 53%처럼 보이지만 글자 비교라 박습니다. 채팅은 '데바데' 라고
+       쓰고 정답은 '데드 바이 데이라이트' 라 0 점인데 LLM 은 그 둘을 잇습니다.
+       채팅으로도 못 잡는 건 `다양한 동작 프리셋 알아보기`·`머신 파티` 뿐이고,
+       둘 다 이름이 아니라 묘사입니다.
+    """
     # 근거를 붙일 자리를 고르게 흩뿌립니다. 앞부분에만 몰리면 뒷구간을 못 봅니다.
     step = max(1, len(items) // SECTION_EVIDENCE_SPOTS) if items else 1
+    index = _topic_index(chat_log)
     lines: list[str] = []
+    shown: set[str] = set()
+
     for idx, item in enumerate(items):
         sec = item.get("time_sec", 0)
         lines.append(f"{item.get('time') or sec_to_hms(sec)} {item.get('title','')}")
         if idx % step:
             continue
+
         said = speech.get(sec)
         if said is None and speech:
             near = min(speech, key=lambda s: abs(s - sec))
@@ -177,12 +263,20 @@ def _build_listing(items: list[dict], speech: dict[int, str]) -> str:
                 said = speech[near]
         if said:
             lines.append(f"    말: {said}")
+
+        # 바로 앞자리에서 이미 보여준 낱말은 뺍니다. 같은 목록이 계속 반복되면
+        # 프롬프트만 길어지고 구간이 바뀐 지점이 오히려 안 보입니다.
+        words = [w for w in _topic_words(index, sec) if w not in shown]
+        if words:
+            shown.update(words)
+            lines.append(f"    채팅: {', '.join(words)}")
+
     return "\n".join(lines)
 
 
 def build_sections(timeline: list[dict], api_key, provider: str = "nvidia",
                    model: str | None = None, stt_results: dict | None = None,
-                   vod_title: str = "") -> list[dict]:
+                   vod_title: str = "", chat_log: list[dict] | None = None) -> list[dict]:
     """
     완성된 타임라인을 한 번 훑어 섹션 경계를 뽑습니다. LLM 호출 1회.
     실패하면 빈 목록을 돌려주고, 호출부는 섹션 없이 진행합니다.
@@ -196,7 +290,7 @@ def build_sections(timeline: list[dict], api_key, provider: str = "nvidia",
     if len(items) < SECTION_MIN_ITEMS * 2:
         return []
 
-    listing = _build_listing(items, _speech_map(stt_results))
+    listing = _build_listing(items, _speech_map(stt_results), chat_log)
     if vod_title:
         # 방송 제목에 활동이 적혀 있는 경우가 많습니다("낚시 방법 알려드림").
         listing = f"방송 제목: {_strip_markup(vod_title)[:80]}\n\n{listing}"

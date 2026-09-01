@@ -850,6 +850,108 @@ def test_section_prompt_gets_what_streamer_actually_said():
     assert "말:" not in _build_listing(items, {})
 
 
+def test_chat_topic_words_surface_the_game_name():
+    """
+    ⚠️ 이 테스트가 막는 것: 섹션 근거로 STT 만 쓰는 동작입니다.
+
+    STT 만 주면 LLM 이 '들리는 말'로 이름을 짓습니다. 실측으로 `노움 강도단` 을
+    '사악한 노움 전투', `엑스컴 2` 를 '트럼프 보이스 모드 & 클린봇' 이라고
+    불렀습니다. 시청자는 게임 이름을 정확히 칩니다 — 그 구간 채팅에
+    '노움' 70번, '엑스컴' 23번이 있었습니다.
+    """
+    from modules.timeline_group import (_topic_index, _topic_words,
+                                        TOPIC_BUCKET_SEC)
+
+    chat = []
+    # 방송 내내 나오는 말은 화제어가 되면 안 됩니다. 게임 이름만 뒤쪽에 몰립니다.
+    for bucket in range(12):
+        base = bucket * TOPIC_BUCKET_SEC
+        for n in range(30):
+            chat.append({"sec": base + n, "content": "ㅋㅋㅋ 개웃기네"})
+        if bucket >= 8:
+            for n in range(30, 60):
+                chat.append({"sec": base + n, "content": "노움 강도단 재밌다"})
+
+    index = _topic_index(chat)
+    late = _topic_words(index, 10 * TOPIC_BUCKET_SEC)
+    early = _topic_words(index, 1 * TOPIC_BUCKET_SEC)
+
+    assert "노움" in late, f"게임 이름이 화제어에 없습니다: {late}"
+    assert "노움" not in early, "게임을 안 하던 구간에 이름이 새면 안 됩니다"
+    assert "개웃기네" not in late, f"방송 내내 나오는 말이 섞였습니다: {late}"
+
+
+def test_section_prompt_carries_chat_topic_words():
+    """화제어를 뽑아만 두고 프롬프트에 안 넣으면 아무 소용이 없습니다."""
+    from modules.timeline_group import _build_listing, TOPIC_BUCKET_SEC
+
+    chat = []
+    for bucket in range(12):
+        base = bucket * TOPIC_BUCKET_SEC
+        for n in range(30):
+            chat.append({"sec": base + n, "content": "ㅋㅋㅋ 개웃기네"})
+        if bucket >= 8:
+            for n in range(30, 60):
+                chat.append({"sec": base + n, "content": "노움 강도단 재밌다"})
+
+    items = [{"time_sec": 10 * TOPIC_BUCKET_SEC, "time": "1:40:00",
+              "title": "ㅋㅋㅋ 대참사"}]
+    listing = _build_listing(items, {}, chat)
+    assert "채팅:" in listing, "화제어 줄이 프롬프트에 없습니다"
+    assert "노움" in listing, f"게임 이름이 프롬프트에 안 실렸습니다:\n{listing}"
+
+    # 채팅을 안 주면(=예전 동작) 그 줄이 아예 없습니다.
+    assert "채팅:" not in _build_listing(items, {}, None)
+
+
+def test_build_sections_wires_chat_into_the_prompt():
+    """
+    함수는 멀쩡한데 호출부가 채팅을 안 넘기면 아무 일도 안 일어납니다.
+    실제로 프롬프트에 실려 나가는지를 LLM 호출을 가로채서 확인합니다.
+    """
+    from modules import llm_prompt, timeline_group
+    from modules.timeline_group import build_sections, TOPIC_BUCKET_SEC
+
+    sent: dict = {}
+
+    def fake_post(url, pool, payload):
+        sent["prompt"] = payload["messages"][-1]["content"]
+        return {"choices": [{"message": {"content": '{"sections":[]}'},
+                             "finish_reason": "stop"}]}
+
+    chat = []
+    for bucket in range(12):
+        base = bucket * TOPIC_BUCKET_SEC
+        for n in range(30):
+            chat.append({"sec": base + n, "content": "ㅋㅋㅋ 개웃기네"})
+        if bucket >= 8:
+            for n in range(30, 60):
+                chat.append({"sec": base + n, "content": "노움 강도단 재밌다"})
+
+    timeline = [{"time_sec": 8 * TOPIC_BUCKET_SEC + i * 60,
+                 "time": sec_to_hms(8 * TOPIC_BUCKET_SEC + i * 60),
+                 "title": f"항목{i}", "level": 0} for i in range(10)]
+
+    original = llm_prompt._post_with_retry
+    try:
+        llm_prompt._post_with_retry = fake_post
+        timeline_group.build_sections(timeline, "key", chat_log=chat)
+    finally:
+        llm_prompt._post_with_retry = original
+
+    assert sent.get("prompt"), "LLM 호출 자체가 안 갔습니다"
+    assert "노움" in sent["prompt"], "채팅이 프롬프트까지 배선되지 않았습니다"
+
+
+def test_chat_topic_words_survive_broken_chat():
+    """채팅이 깨진 모양으로 와도 섹션 생성이 죽으면 안 됩니다."""
+    from modules.timeline_group import _topic_index, _topic_words
+
+    assert _topic_words(_topic_index(None), 0) == []
+    broken = [None, "문자열", {"sec": None}, {"content": None}, {}]
+    assert _topic_words(_topic_index(broken), 0) == []
+
+
 def test_section_evidence_survives_broken_stt():
     """STT 가 깨진 모양으로 와도 섹션 생성이 죽으면 안 됩니다."""
     from modules.timeline_group import _speech_map
