@@ -264,11 +264,17 @@ def _build_listing(items: list[dict], speech: dict[int, str],
         if said:
             lines.append(f"    말: {said}")
 
-        # 바로 앞자리에서 이미 보여준 낱말은 뺍니다. 같은 목록이 계속 반복되면
+        # 바로 앞자리와 겹치는 낱말만 뺍니다. 같은 목록이 줄줄이 반복되면
         # 프롬프트만 길어지고 구간이 바뀐 지점이 오히려 안 보입니다.
-        words = [w for w in _topic_words(index, sec) if w not in shown]
+        #
+        # ⚠️ 여기서 '지금까지 나온 낱말 전부'를 빼면 안 됩니다. 사람은 같은 게임으로
+        #    돌아옵니다. 정답 6편에도 콜 오브 듀티·데드 바이 데이라이트가 두 번씩
+        #    나옵니다. 누적으로 지우면 두 번째 구간에서 게임 이름이 사라져
+        #    "돌아왔다"는 신호가 통째로 없어집니다.
+        current = _topic_words(index, sec)
+        words = [w for w in current if w not in shown]
+        shown = set(current)
         if words:
-            shown.update(words)
             lines.append(f"    채팅: {', '.join(words)}")
 
     return "\n".join(lines)

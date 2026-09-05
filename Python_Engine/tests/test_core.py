@@ -609,14 +609,27 @@ def test_style_checker_accepts_real_human_titles():
     pattern = re.compile(r"^(?:-\s*)?(?:\d+:)?\d{1,2}:\d{2}\s*[-–—.]?\s+(.*)$")
     checked = 0
 
+    # 시각으로 시작하는 줄은 전부 제목이 뽑혀야 합니다.
+    # ⚠️ 예전에는 '50건 이상'으로 검사했는데, 그건 파싱이 아니라 방송 길이를
+    #    재는 자였습니다. 항목 46개짜리 정답(독케익 하우스2)이 들어오자
+    #    파싱은 멀쩡한데 실패했습니다. 편수에 안 흔들리는 기준으로 바꿉니다.
+    stamped = re.compile(r"^(?:-\s*)?(?:\d+:)?\d{1,2}:\d{2}\b")
+
     for fixture in fixtures:
         titles = []
+        stamp_lines = 0
         for line in fixture.read_text(encoding="utf-8").splitlines():
-            match = pattern.match(line.strip())
+            line = line.strip()
+            if stamped.match(line):
+                stamp_lines += 1
+            match = pattern.match(line)
             if match and match.group(1).strip():
                 titles.append(match.group(1).strip())
 
-        assert len(titles) >= 50, f"{fixture.name} 파싱이 덜 됨: {len(titles)}건"
+        assert stamp_lines >= 20, f"{fixture.name} 을 못 읽었습니다: {stamp_lines}줄"
+        # 제목 없이 시각만 적은 줄이 정답에도 몇 개 있습니다(예: "- 02:11:24").
+        assert len(titles) >= stamp_lines * 0.85, (
+            f"{fixture.name} 파싱이 덜 됨: 시각 줄 {stamp_lines}개 중 {len(titles)}개만 제목이 나옴")
         flagged = [t for t in titles if style_flags(t)]
         rate = len(flagged) / len(titles)
         assert rate <= 0.05, (
@@ -941,6 +954,33 @@ def test_build_sections_wires_chat_into_the_prompt():
 
     assert sent.get("prompt"), "LLM 호출 자체가 안 갔습니다"
     assert "노움" in sent["prompt"], "채팅이 프롬프트까지 배선되지 않았습니다"
+
+
+def test_returning_to_a_game_still_shows_its_name():
+    """
+    ⚠️ 사람은 같은 게임으로 돌아옵니다. 정답 6편에도 콜 오브 듀티·데드 바이
+    데이라이트가 두 번씩 나옵니다. 화제어를 누적으로 지우면 두 번째 구간에서
+    게임 이름이 사라져 '돌아왔다'는 신호가 통째로 없어집니다.
+    """
+    from modules.timeline_group import _build_listing, TOPIC_BUCKET_SEC
+
+    chat = []
+    for bucket in range(30):
+        base = bucket * TOPIC_BUCKET_SEC
+        for n in range(30):
+            chat.append({"sec": base + n, "content": "ㅋㅋㅋ 개웃기네"})
+        # 게임 → 저챗 → 같은 게임
+        if bucket < 8 or bucket >= 22:
+            for n in range(30, 60):
+                chat.append({"sec": base + n, "content": "노움 강도단 재밌다"})
+
+    items = [{"time_sec": b * TOPIC_BUCKET_SEC,
+              "time": sec_to_hms(b * TOPIC_BUCKET_SEC),
+              "title": f"항목{b}"} for b in range(30)]
+    listing = _build_listing(items, {}, chat)
+
+    tail = listing[len(listing) // 2:]
+    assert "노움" in tail, "게임으로 돌아온 뒤에도 이름이 보여야 합니다"
 
 
 def test_chat_topic_words_survive_broken_chat():
