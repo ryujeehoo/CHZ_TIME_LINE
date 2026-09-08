@@ -387,6 +387,56 @@ _PRESENCE_ALWAYS_RATIO = 0.45      # 방송의 이만큼에 이름이 뜨면 '�
 _PRESENCE_GAP_SEC = 1800           # 이만큼 조용했다가 다시 나오면 '진짜 재등장'
 
 
+# 웃음만 있고 내용이 없는 말들. "개웃기네" 는 무슨 일인지 안 알려줍니다.
+_REACTION_ONLY = re.compile(
+    r"^(개?웃|웃기|미쳤|실화|레전드|찐|ㄹㅇ|인정|맞말|아니|뭐야|뭐임|모야|왜저래|"
+    r"바보|병맛|킹받|잼|재밌|개꿀|화이팅|굿|좋다|대박)")
+# 문장 끝에 붙어 판단만 남기는 꼬리. 앞의 서술은 살리고 이것만 떼어냅니다.
+_EVAL_TAIL = re.compile(
+    r"\s*(게|건|거)?\s*(개?웃기\w*|웃긴\w*|레전드\w*|미쳤\w*|실화\w*|대박\w*)[ㅋㅎ!?~.\s]*$")
+# 서술로 끝나는 꼴. "떨어지는", "죽음", "터졌다" 처럼 무슨 일인지 담고 있습니다.
+_PREDICATE = re.compile(r"(는|은|던|한|função)?\s*\S*(다|네|음|함|짐|김|림|는데|더라|았어|었어|해|간다|온다)[ㅋㅎ!?~.\s]*$")
+
+
+def describe_laugh(chat_window: list[dict], limit: int = 4) -> list[str]:
+    """
+    웃음이 터진 구간에서 '무슨 일이었는지 설명하는' 채팅만 골라냅니다.
+
+    ㅋㅋ 폭발 자체는 반응이라 내용이 없습니다. 그런데 그 옆에는 시청자가
+    본 것을 그대로 적어 둔 말이 섞여 있습니다. (실측 2:55 구간)
+        ㅈㄴ매가리 없이 떨어지는 게 개웃기네 ㅋㅋㅋㅋ   ← 여기서 앞부분
+        개웃기게 죽음 · 꾸역꾸역 · 표독하이
+    "개웃기네" 같은 평가만 남은 말은 버리고, 서술이 있는 말만 남깁니다.
+    끝에 붙은 평가 꼬리("~게 개웃기네")는 떼어냅니다.
+    """
+    scored: list[tuple[float, str]] = []
+    for chat in chat_window:
+        text = _normalize_message(chat.get("content") or chat.get("message") or "")
+        text = _EVAL_TAIL.sub("", text).strip()
+        if not (4 <= len(text) <= 40):
+            continue
+        if _REACTION_ONLY.match(text):
+            continue
+        if not _HANGUL_TOKEN.search(text):
+            continue
+        score = len(text) / 10.0
+        if _PREDICATE.search(text):
+            score += 1.0                 # 무슨 일인지 서술하고 있음
+        if text.endswith("?"):
+            score += 0.5                 # 질문은 화제 그 자체인 경우가 많음
+        scored.append((score, text))
+
+    scored.sort(key=lambda x: -x[0])
+    out: list[str] = []
+    for _, text in scored:
+        if any(text in kept or kept in text for kept in out):
+            continue
+        out.append(text)
+        if len(out) >= limit:
+            break
+    return out
+
+
 def presence_profile(chat_log: list[dict], names: list[str]) -> dict:
     """
     이름별로 '방송 내내 있었는지' vs '어느 순간 나타났는지'를 잽니다.

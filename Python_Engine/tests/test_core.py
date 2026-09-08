@@ -1632,5 +1632,43 @@ def test_output_example_does_not_teach_arrival_titles():
     """
     assert "등장" not in llm_prompt._OUTPUT_FORMAT
 
+
+def test_pipeline_passes_context_hints_to_llm():
+    """
+    맥락 단서(presence / laugh_notes / mood / 방송 제목)가 실제로 프롬프트까지
+    가는지 확인합니다.
+
+    병합 때 pipeline.py 를 통째로 상대 버전으로 받으면서 presence 배선이
+    조용히 사라진 적이 있습니다. 프롬프트 규칙과 함수는 남아 있어서
+    테스트도 통과하고 실행도 되는데, LLM 은 판정을 못 받는 상태였습니다.
+    """
+    from modules import pipeline
+
+    captured = {}
+
+    def fake_generate(api_key, dialogue, chat, peak, provider, model, hints):
+        captured.update(hints or {})
+        return []
+
+    original = pipeline.llm_prompt.generate_timeline_chapter
+    pipeline.llm_prompt.generate_timeline_chapter = fake_generate
+    try:
+        task = pipeline.store.create("https://chzzk.naver.com/video/1", "1")
+        peak = {"start_sec": 0, "end_sec": 240, "peak_sec": 60, "chat_volume": 5,
+                "laugh_count": 999, "mentions": ["니니아"]}
+        stt = {0: {"peak": peak, "dialogue": []}}
+        chat = ([{"sec": t, "content": "니니아 뭐해"} for t in range(0, 3000, 60)]
+                + [{"sec": 62, "content": "체급으로 밀어버리네 ㅋㅋㅋ"}])
+        pipeline._generate_titles(task.task_id, stt, chat, "key-a", "nvidia", None,
+                                  lambda: False, "테스트 방송")
+    finally:
+        pipeline.llm_prompt.generate_timeline_chapter = original
+
+    assert captured, "work() 가 호출되지 않았습니다"
+    for key in ("presence", "laugh_notes", "mood", "broadcast_title"):
+        assert key in captured, f"hints 에 {key} 가 없습니다 (배선이 끊겼습니다)"
+    assert captured["broadcast_title"] == "테스트 방송"
+    assert captured["presence"], "언급된 이름이 있는데 presence 판정이 비었습니다"
+
 if __name__ == "__main__":
     raise SystemExit(main())

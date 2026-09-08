@@ -191,6 +191,11 @@ def _generate_titles(task_id, stt_results, chat_log, api_key, provider, model, c
     #    넘어가 401 이 나고 모든 키가 죽은 것으로 처리됩니다. (실측으로 확인)
     key_pool = llm_prompt.KeyPool(llm_prompt._as_key_list(api_key))
 
+    # 이름이 몰렸다고 '등장'이 아닙니다. 방송 전체에서 그 이름이 어떻게 분포하는지
+    # 미리 재둬야 "내내 있던 사람"과 "방금 들어온 사람"을 가릅니다.
+    presence = trigger_learner.presence_profile(
+        chat_log, sorted(trigger_learner.active_aliases()))
+
     def work(entry: dict):
         peak = entry["peak"]
         dialogue = entry["dialogue"]
@@ -212,6 +217,17 @@ def _generate_titles(task_id, stt_results, chat_log, api_key, provider, model, c
             "mood": trigger_learner.summarize_mood(
                 chat_crawler.chat_between(
                     chat_log, peak["start_sec"] - 600, peak["end_sec"] + 600)),
+            # ㅋㅋ 폭발 자체는 "웃겼다" 만 알려주고 무슨 일인지는 안 알려줍니다.
+            # 그 옆에 시청자가 본 것을 그대로 적어둔 말이 섞여 있어서 그걸 뽑습니다.
+            # (샘플링된 sliced 말고 원본을 씁니다 - 220건으로 줄이면 다 날아갑니다)
+            "laugh_notes": trigger_learner.describe_laugh(
+                chat_crawler.chat_between(chat_log, peak["peak_sec"] - 30,
+                                          peak["peak_sec"] + 40))
+            if peak.get("laugh_count", 0) >= config.PEAK_LAUGH_THRESHOLD else [],
+            "presence": [
+                trigger_learner.describe_presence(presence, name, peak["start_sec"])
+                for name in (peak.get("mentions") or [])
+            ],
             "insider_chats": [
                 c for c in sliced
                 if c.get("role") in (trigger_learner.ROLE_STREAMER,
