@@ -11,7 +11,7 @@ const DEFAULTS = {
   engineUrl: 'http://127.0.0.1:8000',
   llmProvider: 'nvidia',
   maxPeaks: 400,
-  sensitivity: 1.0,
+  sensitivity: 2.0,
 };
 
 const PROVIDER_HELP = {
@@ -21,9 +21,10 @@ const PROVIDER_HELP = {
 };
 
 const SENSITIVITY_LABEL = (value) => {
-  if (value < 0.8) return '엄격';
-  if (value < 1.2) return '보통';
-  if (value < 1.6) return '넉넉';
+  // 정답 8편 실측으로 2.0 이 기본입니다(후보 재현율 83.8% → 95.0%).
+  if (value < 1.0) return '엄격';
+  if (value < 1.6) return '적게';
+  if (value < 2.3) return '보통';
   return '매우 넉넉';
 };
 

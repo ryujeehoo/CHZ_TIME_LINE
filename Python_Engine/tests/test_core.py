@@ -198,6 +198,28 @@ def test_analyze_chat_peaks_finds_spike():
     assert spike["end_sec"] == spike["start_sec"] + 240
 
 
+def test_default_sensitivity_comes_from_config():
+    """
+    민감도 기본값이 네 군데(config · crawler · API · 확장)에 따로 박혀 있었습니다.
+    crawler 가 config 를 따르는지, 그리고 그 값이 실측으로 고른 값인지 묶어 둡니다.
+    (정답 8편: 1.0 → 83.8%, 2.0 → 95.0%. config.PEAK_SENSITIVITY 주석의 표)
+    """
+    chat = []
+    for m in range(60):
+        chat += make_chat(m, 10)
+    chat += make_chat(30, 200, "ㅋㅋㅋㅋㅋ 레전드 미쳤다")
+    # 1.0 에선 못 잡고 2.0 에선 잡히는 크기. 기존 10건 + 6건 = 16건:
+    #   배율 1.6 (임계 2.5 vs 1.25) · 건수 16 (임계 20 vs 10). 웃음 임계에 안 걸리게 ㅋ 없이.
+    chat += make_chat(45, 6, "이건 좀 신기하네")
+
+    assert config.PEAK_SENSITIVITY >= 2.0, "민감도 기본값이 실측값 밑으로 내려갔습니다"
+    default = {p["minute"] for p in analyze_chat_peaks(chat)}
+    explicit = {p["minute"] for p in analyze_chat_peaks(chat, sensitivity=config.PEAK_SENSITIVITY)}
+    assert default == explicit, "sensitivity=None 이 config 기본값을 안 따릅니다"
+    strict = {p["minute"] for p in analyze_chat_peaks(chat, sensitivity=1.0)}
+    assert 45 in default and 45 not in strict, f"기본값이 1.0 보다 많이 잡아야 합니다: 기본 {sorted(default)} · 1.0 {sorted(strict)}"
+
+
 def test_analyze_chat_peaks_detects_join():
     chat = []
     for m in range(30):

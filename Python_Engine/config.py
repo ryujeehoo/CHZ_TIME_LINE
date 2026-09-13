@@ -97,6 +97,16 @@ CHAT_MAX_MESSAGE_LEN = _env_int("CHZZK_CHAT_MAX_MSG_LEN", 120)
 CHAT_SLICE_MAX_CHARS = _env_int("CHZZK_CHAT_SLICE_MAX_CHARS", 12000)
 
 # ---------------------------------------------------------------- 피크(Peak) 탐지 전략
+# 탐지 민감도. 아래 임계값들을 이 값으로 나눕니다(클수록 많이 잡음).
+#
+# 2026-09-14 정답 8편(계춘회 7 + 독케익 1)으로 잰 후보 재현율:
+#     민감도    1.0    1.3    1.6    2.0    2.5
+#     재현율  83.8%  88.6%  93.1%  95.0%  95.8%
+#     과잉    2.73배 3.11배 3.57배 3.79배 3.93배
+# 8편 전부 단조 증가였고 2.0 에서 거의 평평해집니다. 1.0 은 후보를 11%p 버리고
+# 있었습니다. 과잉이 늘면 LLM 호출도 그만큼(약 40%) 늘어 시간이 더 걸립니다.
+# 채점이 F2(재현율 2배 가중)라 이득이 확실해 2.0 을 기본으로 잡았습니다.
+PEAK_SENSITIVITY = _env_float("CHZZK_PEAK_SENSITIVITY", 2.0)
 PEAK_SPIKE_RATIO = _env_float("CHZZK_PEAK_RATIO", 2.5)      # 이동평균 대비 배율
 PEAK_MIN_CHATS = _env_int("CHZZK_PEAK_MIN_CHATS", 20)       # 최소 채팅 수(잡음 제거)
 PEAK_LAUGH_THRESHOLD = _env_int("CHZZK_PEAK_LAUGH", 15)
@@ -296,7 +306,13 @@ LLM_PROVIDERS = {
         "url": "https://integrate.api.nvidia.com/v1/chat/completions",
         # ⚠️ /v1/models 목록에 있다고 호출까지 되는 게 아닙니다. 무료 티어는 일부만 열립니다.
         #    실측으로 호출까지 확인된 모델만 기본값으로 씁니다. (tools/find_models.py)
-        "model": _env_str("CHZZK_NVIDIA_MODEL", "meta/llama-3.3-70b-instruct"),
+        #
+        # 2026-09-14 실측: meta/llama-3.3-70b-instruct 는 2026-08-26 부로 서비스 종료
+        #   (HTTP 410 Gone). 아래 주석들이 "기본 모델인 gpt-oss-20b" 라고 쓰고 있었는데
+        #   실제 값은 죽은 llama 였습니다. 같은 날 gpt-oss-120b · llama-3.1-70b ·
+        #   llama-4-maverick · qwen3-next-80b · nemotron-super-49b 도 전부 410 이었고,
+        #   gpt-oss-20b 만 호출이 됐습니다.
+        "model": _env_str("CHZZK_NVIDIA_MODEL", "openai/gpt-oss-20b"),
         "label": "NVIDIA NIM",
     },
     "openai": {

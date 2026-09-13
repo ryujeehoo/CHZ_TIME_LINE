@@ -248,7 +248,10 @@ def _build_listing(items: list[dict], speech: dict[int, str],
     step = max(1, len(items) // SECTION_EVIDENCE_SPOTS) if items else 1
     index = _topic_index(chat_log)
     lines: list[str] = []
-    shown: set[str] = set()
+    # 채팅 근거는 집계 창의 절반 간격으로만 찍습니다. 창이 60분인데 8분마다
+    # 찍으면 이웃한 줄이 거의 같은 목록이 되어 프롬프트만 길어집니다.
+    topic_gap = TOPIC_WINDOW_SEC // 2
+    last_topic_sec: int | None = None
 
     for idx, item in enumerate(items):
         sec = item.get("time_sec", 0)
@@ -264,17 +267,17 @@ def _build_listing(items: list[dict], speech: dict[int, str],
         if said:
             lines.append(f"    말: {said}")
 
-        # 바로 앞자리와 겹치는 낱말만 뺍니다. 같은 목록이 줄줄이 반복되면
-        # 프롬프트만 길어지고 구간이 바뀐 지점이 오히려 안 보입니다.
-        #
-        # ⚠️ 여기서 '지금까지 나온 낱말 전부'를 빼면 안 됩니다. 사람은 같은 게임으로
-        #    돌아옵니다. 정답 6편에도 콜 오브 듀티·데드 바이 데이라이트가 두 번씩
-        #    나옵니다. 누적으로 지우면 두 번째 구간에서 게임 이름이 사라져
-        #    "돌아왔다"는 신호가 통째로 없어집니다.
-        current = _topic_words(index, sec)
-        words = [w for w in current if w not in shown]
-        shown = set(current)
+        if last_topic_sec is not None and sec - last_topic_sec < topic_gap:
+            continue
+        # ⚠️ 앞줄과 겹치는 낱말을 빼면 안 됩니다. 실측(15076095)으로 확인했습니다.
+        #    "바로 앞자리와 겹치는 것만 빼기"를 했더니 한 줄에 1~3개만 남았고
+        #    (`실시` / `핀란드, 데스노트` / `로또, 아저씨`), 게임 이름 `마썸카`는
+        #    한 번 나온 뒤 항상 "앞자리에 있었던 것"이라 영영 지워졌습니다.
+        #    LLM 은 그 잔여물을 보고 섹션을 '데스노트'라고 지었습니다.
+        #    섹션을 정의하는 건 바로 그 '계속 나오는' 낱말입니다. 반복이 신호입니다.
+        words = _topic_words(index, sec)
         if words:
+            last_topic_sec = sec
             lines.append(f"    채팅: {', '.join(words)}")
 
     return "\n".join(lines)

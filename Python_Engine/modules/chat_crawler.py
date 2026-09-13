@@ -194,14 +194,14 @@ _ARRIVAL_RE = re.compile(config.ARRIVAL_PATTERN)
 
 def analyze_chat_peaks(chat_log: list[dict],
                        max_peaks: int | None = None,
-                       sensitivity: float = 1.0,
+                       sensitivity: float | None = None,
                        chunk_lead: int | None = None,
                        chunk_duration: int | None = None,
                        extra_aliases: dict[str, list[str]] | None = None) -> list[dict]:
     """
     분당 채팅 통계를 내고 '평소보다 튄 구간'을 피크로 추출합니다.
 
-    sensitivity: 1.0이 기본. 값이 클수록 임계값이 완화되어 더 많이 잡습니다.
+    sensitivity: 기본은 config.PEAK_SENSITIVITY(2.0). 값이 클수록 임계값이 완화되어 더 많이 잡습니다.
 
     반환 항목은 문자열이 아니라 '초 단위 정수'를 기준으로 삼습니다.
     (기존 코드의 시간 문자열 파싱 오류를 원천 차단)
@@ -215,7 +215,7 @@ def analyze_chat_peaks(chat_log: list[dict],
         return []
 
     max_peaks = max_peaks or config.MAX_PEAKS
-    sensitivity = max(0.3, min(3.0, float(sensitivity or 1.0)))
+    sensitivity = max(0.3, min(3.0, float(sensitivity or config.PEAK_SENSITIVITY)))
     chunk_lead = config.CHUNK_LEAD_SEC if chunk_lead is None else max(0, int(chunk_lead))
     chunk_duration = (config.CHUNK_DURATION_SEC if chunk_duration is None
                       else max(30, int(chunk_duration)))
