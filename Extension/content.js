@@ -736,7 +736,7 @@
   async function resetAllSettings() {
     await send('saveSettings', {
       values: {
-        llmProvider: 'nvidia', llmModel: '', maxPeaks: 400, sensitivity: 1.0,
+        llmProvider: 'nvidia', llmModel: '', maxPeaks: 400, sensitivity: 2.0,
         chunkLead: 60, chunkDuration: 240, whisperModel: '', panelOpacity: 1,
         engineUrl: 'http://127.0.0.1:8000',
       },

@@ -32,7 +32,7 @@ class CancelledError(RuntimeError):
 
 def run_pipeline(task_id: str, vod_url: str, api_key: str,
                  provider: str = "nvidia", model: str | None = None,
-                 max_peaks: int | None = None, sensitivity: float = 1.0,
+                 max_peaks: int | None = None, sensitivity: float | None = None,
                  chunk_lead: int | None = None, chunk_duration: int | None = None,
                  whisper_model: str | None = None) -> None:
     """백그라운드 스레드에서 실행되는 본체. 예외는 여기서 모두 흡수합니다."""
