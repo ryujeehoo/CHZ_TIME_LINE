@@ -1,0 +1,87 @@
+<meta charset="utf-8">
+<title>확장 프리뷰 하니스</title>
+<style>
+  body{margin:0;font:14px system-ui;background:#0f1013;color:#ddd}
+  .fake{padding:24px}
+  .fake h1{font-size:18px;margin:0 0 6px}
+  .fake p{color:#888;margin:0}
+  #vid{width:640px;height:360px;background:#1a1c22;border-radius:8px;margin-top:16px;
+       display:flex;align-items:center;justify-content:center;color:#555}
+</style>
+<div class="fake">
+  <h1>치지직 VOD 페이지 (가짜)</h1>
+  <p>확장 패널이 오른쪽에 떠야 정상입니다.</p>
+  <div id="vid">video player</div>
+</div>
+<script>
+// ── chrome API 스텁 ────────────────────────────────────────────────
+const API = 'http://127.0.0.1:8000';
+const store = {
+  get d() { try { return JSON.parse(localStorage.harness || '{}'); } catch { return {}; } },
+  set d(v) { localStorage.harness = JSON.stringify(v); },
+};
+const DEFAULTS = {
+  apiKey: 'HARNESS', llmProvider: 'nvidia', llmModel: '',
+  maxPeaks: 400, sensitivity: 1.0, chunkLead: 60, chunkDuration: 240, whisperModel: '',
+};
+async function req(path, opt = {}) {
+  try {
+    const r = await fetch(API + path, {
+      method: opt.method || 'GET',
+      headers: opt.body ? { 'Content-Type': 'application/json' } : undefined,
+      body: opt.body ? JSON.stringify(opt.body) : undefined,
+    });
+    const data = await r.json();
+    if (!r.ok) return { ok: false, error: data.detail || r.status, status: r.status };
+    // 진짜 background.js 는 {ok, data} 로 감쌉니다. content.js 가 response.data 를 읽습니다.
+    return { ok: true, status: r.status, data };
+  } catch (e) { return { ok: false, offline: true, error: String(e) }; }
+}
+const handlers = {
+  health: () => req('/api/v1/health'),
+  vodMeta: ({ videoNo }) => req('/api/v1/vod/' + videoNo),
+  verify: ({ apiKey, provider }) =>
+      req('/api/v1/verify', { method: 'POST', body: { api_key: apiKey, llm_provider: provider } }),
+  extract: ({ vodUrl }) => {
+    const s = { ...DEFAULTS, ...store.d };
+    return req('/api/v1/extract', { method: 'POST', body: {
+      vod_url: vodUrl, api_key: s.apiKey, llm_provider: s.llmProvider,
+      model: s.llmModel || null, max_peaks: s.maxPeaks, sensitivity: s.sensitivity,
+      chunk_lead: s.chunkLead, chunk_duration: s.chunkDuration,
+      whisper_model: s.whisperModel || null } });
+  },
+  status: ({ taskId }) => req('/api/v1/status/' + taskId),
+  settings: async () => ({ ok: true, data: { ...DEFAULTS, ...store.d } }),
+  saveSettings: async ({ values }) => {
+    store.d = { ...store.d, ...(values || {}) };
+    return { ok: true, data: { ...DEFAULTS, ...store.d } };
+  },
+  cancel: ({ taskId }) => req('/api/v1/cancel/' + taskId, { method: 'POST' }),
+};
+window.chrome = {
+  runtime: {
+    lastError: null,
+    getURL: (p) => '/' + p,
+    sendMessage(msg, cb) {
+      const h = handlers[msg?.type];
+      if (!h) return cb({ ok: false, error: '알 수 없는 요청: ' + msg?.type });
+      h(msg.payload || {}).then(cb).catch((e) => cb({ ok: false, error: String(e) }));
+    },
+  },
+  storage: {
+    local: {
+      async get(keys) {
+        const d = { ...DEFAULTS, ...store.d };
+        if (keys == null) return d;
+        if (typeof keys === 'string') return { [keys]: d[keys] };
+        if (Array.isArray(keys)) return Object.fromEntries(keys.map((k) => [k, d[k]]));
+        return Object.fromEntries(Object.keys(keys).map((k) => [k, d[k] ?? keys[k]]));
+      },
+      async set(obj) { store.d = { ...store.d, ...obj }; },
+      async remove(k) { const d = store.d; delete d[k]; store.d = d; },
+    },
+    onChanged: { addListener() {} },
+  },
+};
+</script>
+<script src="/content.js"></script>
