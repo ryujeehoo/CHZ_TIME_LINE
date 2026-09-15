@@ -98,7 +98,11 @@ SECTION_PROMPT = """너는 방송 타임라인을 정리하는 시청자야.
 게임 이름은 '채팅:' 쪽이 정확해. 방송인은 게임 이름을 잘 안 부르는데
 시청자는 정확히 치거든. 위 예시라면 제목은 '노움 강도단' 이지
 '사악한 노움 전투' 가 아니야. 들리는 말로 짓지 말고 채팅이 부르는 이름을 써.
-채팅이 줄임말을 쓰면 정식 이름으로 펴 줘. (데바데 → 데드 바이 데이라이트)
+채팅이 줄임말로 부르면(마썸카, 데바데) **그 줄임말을 그대로 써.** 시청자는 다
+알아봐. 정식 이름이 뭔지 고민하지 마 — 모르는 이름을 풀어 쓰려고 애쓰다
+답을 못 내는 것보다 줄임말 그대로가 훨씬 나아.
+채팅에 게임 캐릭터·챔피언·아이템 이름이 여럿 보이면 그 게임이야.
+같은 낱말이 30분 넘게 계속 올라오면 그건 저챗이 아니라 그 활동을 하는 중이야.
 '채팅:' 에는 그 구간과 상관없는 낱말도 섞여 있어. 전부 쓰라는 게 아니라
 게임·활동 이름으로 보이는 것만 골라 써.
 
@@ -283,6 +287,15 @@ def _build_listing(items: list[dict], speech: dict[int, str],
     return "\n".join(lines)
 
 
+def resolve_section_model(provider: str, model: str | None) -> tuple[str, str | None]:
+    """섹션 단계에 쓸 (제공자, 모델). 전용 설정이 있으면 그걸, 없으면 소제목 것을 그대로."""
+    if config.SECTION_LLM_MODEL:
+        return (config.SECTION_LLM_PROVIDER or provider), config.SECTION_LLM_MODEL
+    if config.SECTION_LLM_PROVIDER:
+        return config.SECTION_LLM_PROVIDER, None      # 그 제공자의 기본 모델
+    return provider, model
+
+
 def build_sections(timeline: list[dict], api_key, provider: str = "nvidia",
                    model: str | None = None, stt_results: dict | None = None,
                    vod_title: str = "", chat_log: list[dict] | None = None) -> list[dict]:
@@ -304,6 +317,9 @@ def build_sections(timeline: list[dict], api_key, provider: str = "nvidia",
         # 방송 제목에 활동이 적혀 있는 경우가 많습니다("낚시 방법 알려드림").
         listing = f"방송 제목: {_strip_markup(vod_title)[:80]}\n\n{listing}"
 
+    # 섹션만 다른 모델을 쓸 수 있습니다. 소제목용 소형 모델은 이 일을 못 합니다
+    # (config.SECTION_LLM_MODEL 주석의 실측). 설정이 비어 있으면 소제목과 같은 모델.
+    provider, model = resolve_section_model(provider, model)
     provider_cfg = config.provider_config(provider)
     pool = (api_key if isinstance(api_key, llm_prompt.KeyPool)
             else llm_prompt.KeyPool(llm_prompt._as_key_list(api_key)))

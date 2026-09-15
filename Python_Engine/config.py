@@ -161,6 +161,19 @@ PEAK_MA_WINDOW = _env_int("CHZZK_PEAK_MA_WINDOW", 5)        # 이동평균 창(�
 # 응답 5,663자가 전부 사고 과정) 그래서 이 호출만 따로 크게 잡습니다.
 LLM_SECTION_MAX_TOKENS = _env_int("CHZZK_LLM_SECTION_MAX_TOKENS", 8000)
 
+# 섹션(【 】 큰 제목) 단계만 다른 모델/제공자를 쓰게 하는 손잡이. 비우면 소제목과 같은 모델.
+#
+# 2026-09-15 실측: 섹션은 gpt-oss-20b 가 못 합니다. 정답 8편 40개 구간으로
+#   ① 방송 전체를 한 번에 → 채팅 유무와 무관하게 전부 '저챗'
+#   ② 정답 경계를 주고 구간별로 이름만 → 절반쯤 맞지만 실행마다 뒤집힘
+#      (SCP 가 1차엔 맞고 2차엔 옆 구간). 근거 없으면 '롤' 을 지어내고,
+#      한국 줄임말(데바데·마썸카)은 모르고, 제목의 마지막 게임을 전 구간에 바름
+#   ③ "지어내지 마" 를 넣으면 → 정말 다 '저챗'
+# 소제목 200번은 이 모델로 충분하지만, 섹션은 방송당 1번이라 강한 모델을 써도
+# 비용이 거의 없습니다. 여기에 넣으세요. (worklog/18)
+SECTION_LLM_PROVIDER = _env_str("CHZZK_SECTION_PROVIDER", "")
+SECTION_LLM_MODEL = _env_str("CHZZK_SECTION_MODEL", "")
+
 PEAK_MERGE_GAP_MIN = _env_int("CHZZK_PEAK_MERGE_GAP", 1)
 MAX_PEAKS = _env_int("CHZZK_MAX_PEAKS", 400)                # LLM/STT 비용 상한
 

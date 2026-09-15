@@ -1005,6 +1005,57 @@ def test_returning_to_a_game_still_shows_its_name():
     assert "노움" in tail, "게임으로 돌아온 뒤에도 이름이 보여야 합니다"
 
 
+def test_section_stage_can_use_its_own_model():
+    """
+    섹션은 방송당 호출 1번이라 강한 모델을 써도 비용이 없는데, 소제목 200번과
+    같은 모델을 강제하고 있었습니다. gpt-oss-20b 는 섹션을 못 합니다(정답 8편
+    40구간 실측 — config.SECTION_LLM_MODEL 주석). 단계별로 갈라져야 합니다.
+    """
+    from modules.timeline_group import resolve_section_model
+
+    saved = (config.SECTION_LLM_PROVIDER, config.SECTION_LLM_MODEL)
+    try:
+        config.SECTION_LLM_PROVIDER, config.SECTION_LLM_MODEL = "", ""
+        assert resolve_section_model("nvidia", "openai/gpt-oss-20b") == ("nvidia", "openai/gpt-oss-20b")
+
+        config.SECTION_LLM_MODEL = "deepseek-chat"
+        config.SECTION_LLM_PROVIDER = "deepseek"
+        assert resolve_section_model("nvidia", "openai/gpt-oss-20b") == ("deepseek", "deepseek-chat")
+
+        config.SECTION_LLM_MODEL = ""          # 제공자만 바꾸면 그 제공자의 기본 모델
+        assert resolve_section_model("nvidia", "openai/gpt-oss-20b") == ("deepseek", None)
+    finally:
+        config.SECTION_LLM_PROVIDER, config.SECTION_LLM_MODEL = saved
+
+
+def test_build_sections_honours_section_model_override():
+    """설정을 읽기만 하고 실제 호출에 안 쓰면 소용없습니다. 나가는 payload 를 봅니다."""
+    from modules import llm_prompt, timeline_group
+
+    sent: dict = {}
+
+    def fake_post(url, pool, payload):
+        sent["model"] = payload["model"]
+        sent["url"] = url
+        return {"choices": [{"message": {"content": '{"sections":[]}'},
+                             "finish_reason": "stop"}]}
+
+    timeline = [{"time_sec": 600 * i, "time": sec_to_hms(600 * i),
+                 "title": f"항목{i}", "level": 0} for i in range(10)]
+    saved = (config.SECTION_LLM_PROVIDER, config.SECTION_LLM_MODEL)
+    original = llm_prompt._post_with_retry
+    try:
+        llm_prompt._post_with_retry = fake_post
+        config.SECTION_LLM_PROVIDER, config.SECTION_LLM_MODEL = "openai", "gpt-4o"
+        timeline_group.build_sections(timeline, "key", "nvidia", "openai/gpt-oss-20b")
+    finally:
+        llm_prompt._post_with_retry = original
+        config.SECTION_LLM_PROVIDER, config.SECTION_LLM_MODEL = saved
+
+    assert sent.get("model") == "gpt-4o", f"섹션 모델 설정이 호출에 안 실렸습니다: {sent}"
+    assert "openai.com" in sent.get("url", ""), "제공자 설정이 호출에 안 실렸습니다"
+
+
 def test_chat_topic_words_survive_broken_chat():
     """채팅이 깨진 모양으로 와도 섹션 생성이 죽으면 안 됩니다."""
     from modules.timeline_group import _topic_index, _topic_words
