@@ -325,7 +325,18 @@ LLM_PROVIDERS = {
         #   실제 값은 죽은 llama 였습니다. 같은 날 gpt-oss-120b · llama-3.1-70b ·
         #   llama-4-maverick · qwen3-next-80b · nemotron-super-49b 도 전부 410 이었고,
         #   gpt-oss-20b 만 호출이 됐습니다.
-        "model": _env_str("CHZZK_NVIDIA_MODEL", "openai/gpt-oss-20b"),
+        # 2026-12-23 실측: gpt-oss-20b 도 2026-11-18 부로 서비스 종료(410 Gone).
+        #   카탈로그가 95개 → 33개로 통째로 갈렸습니다. 그날 호출까지 된 건
+        #   nemotron-3-ultra-550b-a55b 하나뿐이었습니다. (1.4초, 한국어 정상)
+        #   lightning-30b · qwen4-35b · nemotron-3-nano 는 응답이 비어서 오고,
+        #   gemma-3-12b/4b 는 404 입니다.
+        #
+        # ⚠️ 모델은 주기적으로 죽습니다. "키가 죽었다"로 오진하기 쉬운데,
+        #    모든 모델이 한꺼번에 실패하면 그건 키 문제입니다. 하나만 실패하면
+        #    모델 문제입니다. 상태코드를 보세요 - 410 Gone 이면 서비스 종료입니다.
+        #    .env 의 CHZZK_NVIDIA_MODEL 이 이 기본값을 덮어씁니다. 거기 죽은 모델이
+        #    박혀 있으면 코드를 고쳐도 소용없습니다. 그쪽을 먼저 보세요.
+        "model": _env_str("CHZZK_NVIDIA_MODEL", "nvidia/nemotron-3-ultra-550b-a55b"),
         "label": "NVIDIA NIM",
     },
     "openai": {
