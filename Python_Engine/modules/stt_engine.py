@@ -557,7 +557,9 @@ def run_stt_on_peaks(full_audio_path: str,
             cache[str(peak["peak_sec"])] = dialogue
             new_since_save += 1
             # 12시간짜리 작업이 중간에 죽어도 여태 한 건 살아남게 주기적으로 씁니다.
-            if new_since_save >= 20:
+            # 5개마다 씁니다. 20개면 절전 한 번에 최대 4분치 STT 를 잃는데, 사용자가
+            # 컴퓨터를 오래 못 켜둔다고 해서 손실 창을 1분 안쪽으로 줄였습니다.
+            if new_since_save >= 5:
                 _save_stt_cache(cache_path, cache)
                 new_since_save = 0
             if dialogue:

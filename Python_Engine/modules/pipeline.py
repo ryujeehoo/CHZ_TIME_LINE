@@ -13,7 +13,10 @@ pipeline.py - 4단계 분석 파이프라인 오케스트레이션
 """
 from __future__ import annotations
 
+import io
+import json
 import random
+import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
@@ -23,6 +26,8 @@ from modules import (chat_crawler, downloader, llm_prompt, stt_engine,
                      title_style, timeline_group, trigger_learner)
 from modules.chzzk_api import fetch_video_meta
 from modules.task_store import store
+from pathlib import Path
+
 from modules.utils import dedupe_timeline, parse_video_no, sec_to_hms
 
 
@@ -128,7 +133,7 @@ def run_pipeline(task_id: str, vod_url: str, api_key: str,
         store.set_step(task_id, 4, "타임라인 소제목 생성 중...")
         timeline = _generate_titles(task_id, stt_results, chat_log, api_key,
                                     provider, model, cancelled,
-                                    meta.get("title", ""))
+                                    meta.get("title", ""), video_no)
         guard()
 
         timeline = dedupe_timeline(timeline)
@@ -171,8 +176,25 @@ def run_pipeline(task_id: str, vod_url: str, api_key: str,
 
 
 # ==================================================================== 4단계 상세
+def _llm_cache_path(video_no: str | None, model: str | None) -> Path | None:
+    """창별 LLM 결과 캐시. STT 캐시와 같은 자리, 같은 이유입니다."""
+    if not video_no:
+        return None
+    tag = (model or "default").replace("/", "_")
+    return Path(config.CACHE_DIR) / f"llm_{video_no}_{tag}.json"
+
+
+def _load_llm_cache(path: Path | None) -> dict[str, list[dict]]:
+    if not path or not path.exists():
+        return {}
+    try:
+        return json.load(io.open(path, encoding="utf-8"))
+    except Exception:
+        return {}
+
+
 def _generate_titles(task_id, stt_results, chat_log, api_key, provider, model, cancelled,
-                     broadcast_title: str = ""):
+                     broadcast_title: str = "", video_no: str | None = None):
     """
     구간별 LLM 호출. 네트워크 대기가 대부분이라 스레드로 병렬 처리합니다.
     (동시 호출 수는 config.LLM_CONCURRENCY 로 제한 — 무료 티어 rate limit 방어)
@@ -191,6 +213,28 @@ def _generate_titles(task_id, stt_results, chat_log, api_key, provider, model, c
     #    넘어가 401 이 나고 모든 키가 죽은 것으로 처리됩니다. (실측으로 확인)
     key_pool = llm_prompt.KeyPool(llm_prompt._as_key_list(api_key))
 
+    # 창별 결과를 그때그때 씁니다. 사용자가 컴퓨터를 오래 못 켜둬서 절전으로
+    # 중간에 죽는 일이 있는데, 오디오·STT 는 이미 이어받는데 이 단계만 처음부터
+    # 다시 하고 있었습니다. 12시간 영상이면 15분치 LLM 호출이 통째로 날아갑니다.
+    cache_path = _llm_cache_path(video_no, model or config.provider_config(provider)["model"])
+    llm_cache = _load_llm_cache(cache_path)
+    cache_lock = threading.Lock()
+    if llm_cache:
+        store.log(task_id, f"소제목 캐시 {len(llm_cache)}구간 재사용")
+
+    def _remember(peak_sec: int, chapters: list[dict]) -> None:
+        if not cache_path:
+            return
+        with cache_lock:
+            llm_cache[str(peak_sec)] = chapters
+            try:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = cache_path.with_suffix(".tmp")
+                json.dump(llm_cache, io.open(tmp, "w", encoding="utf-8"), ensure_ascii=False)
+                tmp.replace(cache_path)
+            except Exception:
+                pass
+
     # 이름이 몰렸다고 '등장'이 아닙니다. 방송 전체에서 그 이름이 어떻게 분포하는지
     # 미리 재둬야 "내내 있던 사람"과 "방금 들어온 사람"을 가릅니다.
     presence = trigger_learner.presence_profile(
@@ -199,6 +243,9 @@ def _generate_titles(task_id, stt_results, chat_log, api_key, provider, model, c
     def work(entry: dict):
         peak = entry["peak"]
         dialogue = entry["dialogue"]
+        cached = llm_cache.get(str(peak["peak_sec"]))
+        if cached is not None:
+            return cached
         sliced = chat_crawler.slice_chat_around(
             chat_log, peak["start_sec"], peak["end_sec"]
         )
@@ -234,9 +281,11 @@ def _generate_titles(task_id, stt_results, chat_log, api_key, provider, model, c
                                      trigger_learner.ROLE_MANAGER)
             ][:6],
         }
-        return llm_prompt.generate_timeline_chapter(
+        chapters = llm_prompt.generate_timeline_chapter(
             key_pool, dialogue, sliced, peak, provider, model, hints
         )
+        _remember(peak["peak_sec"], chapters or [])
+        return chapters
 
     with ThreadPoolExecutor(max_workers=max(1, config.LLM_CONCURRENCY)) as executor:
         # 전부 제출해 병렬로 돌리고, 수집은 시간순으로 하여 진행률이 자연스럽게 올라가게 합니다.

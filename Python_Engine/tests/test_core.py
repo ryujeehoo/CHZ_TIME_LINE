@@ -1743,5 +1743,45 @@ def test_pipeline_passes_context_hints_to_llm():
     assert captured["broadcast_title"] == "테스트 방송"
     assert captured["presence"], "언급된 이름이 있는데 presence 판정이 비었습니다"
 
+
+def test_llm_stage_resumes_from_cache(tmp_path_factory=None):
+    """
+    절전으로 중간에 죽으면 LLM 단계는 처음부터 다시 하고 있었습니다.
+    (오디오·STT 는 이어받는데 이 단계만 아니었습니다)
+    두 번째 실행에서 이미 만든 창은 LLM 을 안 부르고 캐시에서 꺼내야 합니다.
+    """
+    import tempfile
+    from pathlib import Path
+    from modules import pipeline
+
+    calls = []
+
+    def fake_generate(api_key, dialogue, chat, peak, provider, model, hints):
+        calls.append(peak["peak_sec"])
+        return [{"time": "00:01:00", "time_sec": 60, "title": "테스트 " + str(peak["peak_sec"])}]
+
+    original_gen = pipeline.llm_prompt.generate_timeline_chapter
+    original_dir = config.CACHE_DIR
+    pipeline.llm_prompt.generate_timeline_chapter = fake_generate
+    config.CACHE_DIR = Path(tempfile.mkdtemp())
+    try:
+        peaks = {sec: {"peak": {"start_sec": sec, "end_sec": sec + 240, "peak_sec": sec,
+                                "chat_volume": 5}, "dialogue": []} for sec in (60, 360, 660)}
+        task = pipeline.store.create("https://chzzk.naver.com/video/77", "77")
+        first = pipeline._generate_titles(task.task_id, peaks, [], "k", "nvidia", None,
+                                          lambda: False, "", video_no="77")
+        assert len(calls) == 3 and len(first) == 3
+
+        # 같은 영상을 다시 돌리면 LLM 호출이 0회여야 합니다.
+        calls.clear()
+        task2 = pipeline.store.create("https://chzzk.naver.com/video/77", "77")
+        second = pipeline._generate_titles(task2.task_id, peaks, [], "k", "nvidia", None,
+                                           lambda: False, "", video_no="77")
+        assert calls == [], f"캐시가 있는데 LLM 을 다시 불렀습니다: {calls}"
+        assert [x["title"] for x in second] == [x["title"] for x in first]
+    finally:
+        pipeline.llm_prompt.generate_timeline_chapter = original_gen
+        config.CACHE_DIR = original_dir
+
 if __name__ == "__main__":
     raise SystemExit(main())
