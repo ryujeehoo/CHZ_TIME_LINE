@@ -81,6 +81,30 @@ def run_pipeline(task_id: str, vod_url: str, api_key: str,
                 "VOD가 비공개이거나 채팅 다시보기가 없는 영상일 수 있습니다."
             )
 
+        # 채팅이 중간에서 끊겼으면 여기서 멈춥니다.
+        #   # 2026-12-23: 방송 종료 1시간 반 뒤에 16시간 VOD 를 돌렸더니 채팅
+        #      다시보기가 아직 색인 중이라 5시간 12분까지만 있었습니다. 그대로
+        #      진행해서 STT·LLM 에 88분을 태우고 1/3짜리 타임라인을 얻었습니다.
+        #      없는 구간은 '사건 없음'과 구분이 안 되므로 재채점도 불가능합니다.
+        #      -> 받다 만 걸 알면 비싼 단계로 넘어가기 전에 멈추는 게 맞습니다.
+        report = dict(chat_crawler.LAST_REPORT)
+        if report and not report.get("complete", True) and not config.ALLOW_PARTIAL_CHAT:
+            reached = sec_to_hms(report["reached_sec"])
+            total = sec_to_hms(report["duration_sec"])
+            raise RuntimeError(
+                f"채팅이 {reached} 에서 끊겼습니다 (방송 {total}, "
+                f"{report['coverage']:.0%}만 수집 · {report['stop_reason']}).\n"
+                "갓 올라온 VOD 는 채팅 다시보기가 뒤에서부터 채워지는 중일 수 있습니다. "
+                "잠시 뒤 다시 시도해 주세요.\n"
+                "받은 만큼만으로 진행하려면 CHZZK_ALLOW_PARTIAL_CHAT=1 을 켜세요."
+            )
+        if report:
+            store.log(
+                task_id,
+                f"채팅 {report['count']:,}개 · {sec_to_hms(report['reached_sec'])} 까지 "
+                f"({report['coverage']:.0%})",
+            )
+
         # 사전에 없는 이름도 잡아내기 위해 채팅에서 직접 이름을 학습합니다.
         # (방송 주인장 본인 이름은 제외해야 매 분 걸려서 노이즈가 됩니다)
         # 제목의 "(w. 모라라, 해블린)" 표기는 공짜로 얻는 정답이라 같이 넘깁니다.

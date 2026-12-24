@@ -90,6 +90,11 @@ CHZZK_NID_SES = _env_str("CHZZK_NID_SES", "")
 
 CHAT_REQUEST_DELAY = _env_float("CHZZK_CHAT_DELAY", 0.12)   # 매너 타임(초)
 CHAT_MAX_PAGES = _env_int("CHZZK_CHAT_MAX_PAGES", 20000)
+# 채팅이 중간에서 끊겨도 그대로 진행할지. 기본은 멈춤.
+#   갓 올라온 VOD 는 채팅 다시보기가 아직 채워지는 중이라 중간에서 끊깁니다.
+#   그걸 모르고 진행하면 없는 구간이 "사건 없음"으로 둔갑합니다. (실측: 16시간
+#   방송을 5시간 12분만 받고 88분을 태웠습니다)
+ALLOW_PARTIAL_CHAT = _env_bool("CHZZK_ALLOW_PARTIAL_CHAT", False)
 CHAT_MAX_RETRY = _env_int("CHZZK_CHAT_MAX_RETRY", 3)
 # 도배 방어. 실제 채팅은 평균 3자 안팎이라 120자면 정상 발화는 안 잘립니다.
 # (상한이 없으면 1000자 도배 220건이 프롬프트 13만 자로 들어가 컨텍스트가 터집니다)

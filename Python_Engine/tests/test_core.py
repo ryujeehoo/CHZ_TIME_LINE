@@ -747,6 +747,72 @@ def test_chat_crawl_escapes_persistent_429():
     assert sess2.calls < 10, f"커서 고정 응답에서 무한루프 ({sess2.calls}회)"
 
 
+def test_partial_chat_is_not_reported_as_complete():
+    """
+    갓 올라온 VOD 는 채팅 다시보기가 아직 채워지는 중이라, 서버가 방송 중간에서
+    nextPlayerMessageTime=None 을 돌려줍니다. 그건 '채팅 끝'이 아니라 '아직 없음'인데
+    둘이 똑같이 생겼습니다.
+
+    실제로 2026-12-23 에 16시간 방송(57,242초)을 5시간 12분(18,720초)까지만 받고도
+    "채팅 수집 완료"를 찍었고, 뒤 단계가 그걸 믿고 88분을 태워 1/3짜리 타임라인을
+    만들었습니다. 없는 구간은 '사건 없음'과 구분이 안 돼서 재채점도 못 합니다.
+    """
+    import json as _json
+    import requests as _rq
+    from modules import chat_crawler as cc
+
+    class HalfWay:
+        """영상 절반쯤에서 next=None 을 주는 서버."""
+        headers = {}
+        def __init__(self): self.t = 0
+        def get(self, url, params=None, timeout=None):
+            r = _rq.Response(); r.status_code = 200
+            self.t += 60_000                      # 한 페이지에 1분씩
+            chats = [{"playerMessageTime": self.t,
+                      "profile": '{"nickname":"ㄱ"}',
+                      "content": "ㅋㅋ"}]
+            # 600초(=방송 1200초의 절반)를 넘기면 "더 없다"고 답한다
+            nxt = None if self.t >= 600_000 else self.t
+            r._content = _json.dumps(
+                {"content": {"videoChats": chats, "nextPlayerMessageTime": nxt}}).encode()
+            return r
+
+    orig_session, orig_sleep = cc.create_session, cc.time.sleep
+    cc.create_session, cc.time.sleep = (lambda: HalfWay()), (lambda _s: None)
+    try:
+        log = cc.fetch_chzzk_chat("1", 1200)       # 방송은 1200초
+    finally:
+        cc.create_session, cc.time.sleep = orig_session, orig_sleep
+
+    rep = cc.LAST_REPORT
+    assert log, "채팅은 받아져야 한다"
+    assert rep.get("complete") is False, \
+        f"절반만 받고도 완료로 보고했다 (coverage={rep.get('coverage')})"
+    assert rep["coverage"] < 0.6, f"커버리지 계산이 틀렸다: {rep}"
+    assert rep["stop_reason"], "종료 사유가 비어 있다"
+
+    # 끝까지 받은 경우는 완료로 나와야 한다 (경고가 늘 뜨면 아무도 안 본다)
+    class ToTheEnd(HalfWay):
+        def get(self, url, params=None, timeout=None):
+            r = _rq.Response(); r.status_code = 200
+            self.t += 60_000
+            chats = [{"playerMessageTime": self.t,
+                      "profile": '{"nickname":"ㄱ"}',
+                      "content": "ㅋㅋ"}]
+            nxt = None if self.t >= 1_200_000 else self.t
+            r._content = _json.dumps(
+                {"content": {"videoChats": chats, "nextPlayerMessageTime": nxt}}).encode()
+            return r
+
+    cc.create_session, cc.time.sleep = (lambda: ToTheEnd()), (lambda _s: None)
+    try:
+        cc.fetch_chzzk_chat("1", 1200)
+    finally:
+        cc.create_session, cc.time.sleep = orig_session, orig_sleep
+    assert cc.LAST_REPORT.get("complete") is True, \
+        f"끝까지 받았는데 미완료로 봤다: {cc.LAST_REPORT}"
+
+
 def test_parse_chat_item_truncates_spam():
     """1000자 도배가 그대로 통과하면 프롬프트가 터진다."""
     spam = "ㅋ" * 1000

@@ -29,6 +29,18 @@ def _noop(_message: str, _ratio: float) -> None:
 
 
 # ==================================================================== 수집
+# 마지막 수집의 결말. 호출한 쪽이 "끝까지 받았는지" 확인할 수 있어야 합니다.
+#   # 2026-12-25: 16시간 VOD 를 5시간 12분만 받고도 "수집 완료"를 찍었습니다.
+#      루프의 탈출구가 6개인데 전부 같은 완료 메시지로 빠져나와서, 뒤의 단계는
+#      채팅이 통째로 다 있는 줄 알고 10시간 42분을 없는 셈 쳤습니다.
+#      그래서 '왜 끝났는지'와 '어디까지 받았는지'를 남깁니다.
+LAST_REPORT: dict = {}
+
+# 커버리지가 이 비율에 못 미치면 중간에 끊긴 것으로 봅니다.
+# (채팅이 방송 맨 끝까지 꽉 차는 일은 드물어서 1.0 으로 두면 멀쩡한 수집도 걸립니다)
+COVERAGE_OK_RATIO = 0.95
+
+
 def fetch_chzzk_chat(video_no: str,
                      duration_sec: int = 0,
                      progress: ProgressFn | None = None,
@@ -55,6 +67,7 @@ def fetch_chzzk_chat(video_no: str,
     pages = 0
     attempts = 0
     consecutive_errors = 0
+    stop_reason = "페이지 상한"
 
     # ⚠️ pages 는 '성공한 페이지'만 세므로 재시도 경로에서는 늘지 않습니다.
     #    그것만 종료 조건으로 두면 서버가 429/오류를 계속 뱉을 때 영원히 돕니다.
@@ -64,6 +77,7 @@ def fetch_chzzk_chat(video_no: str,
 
     while pages < config.CHAT_MAX_PAGES and attempts < max_attempts:
         if should_cancel():
+            stop_reason = "사용자 취소"
             break
 
         attempts += 1
@@ -74,6 +88,7 @@ def fetch_chzzk_chat(video_no: str,
             consecutive_errors += 1
             if consecutive_errors >= config.CHAT_MAX_RETRY:
                 print(f"[chat] 네트워크 오류로 수집 중단: {exc}")
+                stop_reason = f"네트워크 오류: {exc}"
                 break
             time.sleep(1.5 * consecutive_errors)
             continue
@@ -83,16 +98,19 @@ def fetch_chzzk_chat(video_no: str,
             if consecutive_errors >= config.CHAT_MAX_RETRY * 3:
                 print(f"[chat] 429가 {consecutive_errors}회 연속 - 수집 중단 "
                       f"(치지직이 요청을 계속 거부합니다. 잠시 후 다시 시도해 주세요)")
+                stop_reason = "429 연속 거부"
                 break
             time.sleep(min(3.0 * consecutive_errors, 30.0))
             continue
         if response.status_code != 200:
             print(f"[chat] 응답 코드 {response.status_code} - 수집 종료")
+            stop_reason = f"HTTP {response.status_code}"
             break
 
         try:
             content = (response.json() or {}).get("content") or {}
         except ValueError:
+            stop_reason = "응답이 JSON 이 아님"
             break
 
         consecutive_errors = 0
@@ -110,12 +128,18 @@ def fetch_chzzk_chat(video_no: str,
 
         next_cursor = content.get("nextPlayerMessageTime")
         if next_cursor is None:
+            # 서버가 "더 없다"고 한 것일 뿐, 방송 끝이라는 뜻은 아닙니다.
+            # 갓 올라온 VOD 는 채팅 다시보기를 뒤에서부터 채워 넣는 중이라
+            # 중간에서 None 이 옵니다. 판단은 아래 커버리지 검사에 맡깁니다.
+            stop_reason = "서버가 다음 커서를 주지 않음"
             break
         try:
             next_cursor = int(next_cursor)
         except (TypeError, ValueError):
+            stop_reason = "커서 값이 숫자가 아님"
             break
         if next_cursor <= cursor:            # 커서가 안 늘면 무한루프 -> 종료
+            stop_reason = "커서 정체"
             break
         cursor = next_cursor
 
@@ -131,7 +155,39 @@ def fetch_chzzk_chat(video_no: str,
             time.sleep(config.CHAT_REQUEST_DELAY)
 
     chat_log.sort(key=lambda c: c["offset_ms"])
-    progress(f"채팅 수집 완료 ({len(chat_log):,}개)", 1.0)
+
+    # ---------------------------------------------- 어디까지 받았나 (필수 검사)
+    # 위 루프는 탈출구가 8개인데, 예전엔 어디로 빠져나오든 "수집 완료"를 찍었습니다.
+    # 그래서 '방송 끝까지 받음'과 '중간에 포기함'이 호출한 쪽에서 똑같아 보였습니다.
+    reached_sec = chat_log[-1]["offset_ms"] / 1000 if chat_log else 0.0
+    coverage = (reached_sec / duration_sec) if duration_sec else 0.0
+    complete = (not duration_sec) or coverage >= COVERAGE_OK_RATIO
+
+    LAST_REPORT.clear()
+    LAST_REPORT.update({
+        "video_no": str(video_no),
+        "count": len(chat_log),
+        "reached_sec": reached_sec,
+        "duration_sec": duration_sec,
+        "coverage": coverage,
+        "complete": complete,
+        "stop_reason": stop_reason,
+        "pages": pages,
+    })
+
+    if complete:
+        progress(f"채팅 수집 완료 ({len(chat_log):,}개)", 1.0)
+    else:
+        # 조용히 넘어가면 뒤 단계가 없는 구간을 '사건 없음'으로 처리합니다.
+        missing = duration_sec - reached_sec
+        print(f"[chat] ⚠️ 채팅이 {sec_to_hms(reached_sec)} 에서 끊겼습니다 "
+              f"(방송 {sec_to_hms(duration_sec)}, {coverage:.0%}만 수집). "
+              f"사유: {stop_reason}")
+        progress(
+            f"⚠️ 채팅이 {coverage:.0%}만 수집됐습니다 "
+            f"({sec_to_hms(missing)} 누락 · {stop_reason})",
+            1.0,
+        )
     return chat_log
 
 
