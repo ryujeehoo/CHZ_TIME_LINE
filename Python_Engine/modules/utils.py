@@ -130,16 +130,36 @@ def normalize_title(title: str, max_len: int = 60) -> str:
     return cleaned
 
 
+def _grams(s: str) -> set[str]:
+    s = re.sub(r"[^0-9A-Za-z가-힣]", "", s or "")
+    return {s[i:i + 2] for i in range(len(s) - 1)} or ({s} if s else set())
+
+
 def similarity(a: str, b: str) -> float:
     """제목 중복 제거용 간단한 문자 bigram 자카드 유사도 (0.0 ~ 1.0)."""
-    def grams(s: str) -> set[str]:
-        s = re.sub(r"[^0-9A-Za-z가-힣]", "", s or "")
-        return {s[i:i + 2] for i in range(len(s) - 1)} or ({s} if s else set())
-
-    ga, gb = grams(a), grams(b)
+    ga, gb = _grams(a), _grams(b)
     if not ga or not gb:
         return 0.0
     return len(ga & gb) / len(ga | gb)
+
+
+def containment(a: str, b: str) -> float:
+    """
+    짧은 쪽이 긴 쪽에 얼마나 들어있는지 (0.0 ~ 1.0).
+
+    자카드는 한쪽이 길면 분모가 같이 커져서 '포함'을 놓칩니다. 제목을 슬래시로
+    여러 화제를 잇게 한 뒤로 이게 실제로 샜습니다.
+
+      실측 (극기주1일차):
+        01:27  인간 진주 그거 편도가 가끔씩 주는 간식 아님? / 가짜사랑 열창 / 굿즈나 사라고
+        01:29  인간 진주 그거 편도가 가끔씩 주는 간식 아님?
+      뒤엣것이 앞엣것에 통째로 들어있는데 자카드는 0.56 이라 기준 0.72 를
+      넘지 못했고, 둘 다 살아남았습니다.
+    """
+    ga, gb = _grams(a), _grams(b)
+    if not ga or not gb:
+        return 0.0
+    return len(ga & gb) / min(len(ga), len(gb))
 
 
 # 제목이 비슷하다고 지우는 건 '같은 사건을 두 번 뽑았을 때'만 옳습니다.
@@ -148,11 +168,15 @@ def similarity(a: str, b: str) -> float:
 #       서로를 지웠습니다. 사람이 쓴 정답 4편 366건을 그대로 통과시켜 보면
 #       전역 비교는 97.0%, 10분 창 비교는 97.5% 가 살아남습니다.
 TITLE_DUP_WINDOW_SEC = 600
+# 포함 판정을 적용할 최소 길이(문자 bigram 수). 약 9글자.
+#   이보다 짧은 제목은 우연한 포함이 잦아서, 지우기보다 남기는 쪽을 택합니다.
+DUP_MIN_GRAMS = 8
 
 
 def dedupe_timeline(items: list[dict], min_gap_sec: int = 60,
                     title_threshold: float = 0.72,
-                    title_window_sec: int = TITLE_DUP_WINDOW_SEC) -> list[dict]:
+                    title_window_sec: int = TITLE_DUP_WINDOW_SEC,
+                    containment_threshold: float = 0.85) -> list[dict]:
     """
     시간이 너무 가깝거나, 가까운 시간대에 제목이 거의 같은 항목을 제거합니다.
     (LLM이 인접 구간에서 같은 사건을 두 번 뽑는 경우 방어)
@@ -168,7 +192,19 @@ def dedupe_timeline(items: list[dict], min_gap_sec: int = 60,
                 break
             if gap > title_window_sec:
                 continue
-            if similarity(kept.get("title", ""), item.get("title", "")) >= title_threshold:
+            kept_title, item_title = kept.get("title", ""), item.get("title", "")
+            if similarity(kept_title, item_title) >= title_threshold:
+                duplicated = True
+                break
+            # 한쪽이 다른 쪽에 통째로 들어있으면 같은 사건을 또 뽑은 것입니다.
+            # (자카드만으로는 긴 제목에 묻혀 안 걸립니다 - containment 주석 참고)
+            #
+            # 다만 짧은 제목은 우연히 긴 제목 안에 들어가기 쉽습니다. 이 프로젝트는
+            # '과잉 생성보다 누락이 더 나쁘다'가 원칙이라, 애매하면 남깁니다.
+            # 그래서 짧은 쪽이 일정 길이는 돼야 포함으로 지웁니다.
+            if (min(len(_grams(kept_title)), len(_grams(item_title)))
+                    >= DUP_MIN_GRAMS
+                    and containment(kept_title, item_title) >= containment_threshold):
                 duplicated = True
                 break
         if not duplicated:

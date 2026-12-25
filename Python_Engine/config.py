@@ -110,8 +110,18 @@ CHAT_SLICE_MAX_CHARS = _env_int("CHZZK_CHAT_SLICE_MAX_CHARS", 12000)
 #     과잉    2.73배 3.11배 3.57배 3.79배 3.93배
 # 8편 전부 단조 증가였고 2.0 에서 거의 평평해집니다. 1.0 은 후보를 11%p 버리고
 # 있었습니다. 과잉이 늘면 LLM 호출도 그만큼(약 40%) 늘어 시간이 더 걸립니다.
-# 채점이 F2(재현율 2배 가중)라 이득이 확실해 2.0 을 기본으로 잡았습니다.
-PEAK_SENSITIVITY = _env_float("CHZZK_PEAK_SENSITIVITY", 2.0)
+#
+# 2026-12-25 재측정 (tools/baseline.py, 정답 8편 709개, 허용 +-90초):
+#     민감도    1.0    1.2    1.5    2.0    2.5    3.0    4.0
+#     재현율  88.0%  91.5%  94.9%  97.0%  97.3%  98.3%  98.3%
+#     과잉    2.7배  2.9배  3.4배  3.6배  3.6배  3.7배  3.7배
+# 위 표는 2.5 에서 끊고 "평평해졌다"고 결론냈는데, 3.0 에 한 계단이 더 있었습니다.
+# (상한 400 때와 같은 실수입니다 - 스윕을 끊은 자리를 천장으로 착각했습니다)
+# 3.0 에서 포화하고 4.0 은 완전히 같습니다. 2.0 -> 3.0 은 정답 9개를 더 잡는 대신
+# 피크가 3.7%만 늘어서, 재현율 우선 원칙상 거의 공짜입니다.
+#   # 저쪽 PC 가 2.0 으로 내렸던 값입니다. .env 의 CHZZK_PEAK_SENSITIVITY 가
+#      이 기본값을 덮어쓰므로, 양쪽 다 .env 를 확인해야 실제로 적용됩니다.
+PEAK_SENSITIVITY = _env_float("CHZZK_PEAK_SENSITIVITY", 3.0)
 PEAK_SPIKE_RATIO = _env_float("CHZZK_PEAK_RATIO", 2.5)      # 이동평균 대비 배율
 PEAK_MIN_CHATS = _env_int("CHZZK_PEAK_MIN_CHATS", 20)       # 최소 채팅 수(잡음 제거)
 PEAK_LAUGH_THRESHOLD = _env_int("CHZZK_PEAK_LAUGH", 15)

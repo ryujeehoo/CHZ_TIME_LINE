@@ -747,6 +747,42 @@ def test_chat_crawl_escapes_persistent_429():
     assert sess2.calls < 10, f"커서 고정 응답에서 무한루프 ({sess2.calls}회)"
 
 
+def test_dedupe_catches_title_contained_in_longer_one():
+    """
+    제목을 슬래시로 여러 화제를 잇게 한 뒤로, 짧은 제목이 긴 제목에 통째로
+    들어있어도 중복으로 안 걸렸습니다. 자카드는 한쪽이 길면 분모가 커져서
+    포함 관계를 놓칩니다.
+
+    실측 (극기주1일차 16806576):
+      01:27  인간 진주 그거 편도가 가끔씩 주는 간식 아님? / 가짜사랑 열창 / 굿즈나 사라고
+      01:29  인간 진주 그거 편도가 가끔씩 주는 간식 아님?
+    자카드 0.59 라 기준 0.72 를 못 넘어 둘 다 살아남았습니다.
+    """
+    from modules.utils import dedupe_timeline, similarity, containment
+
+    long_t = "인간 진주 그거 편도가 가끔씩 주는 간식 아님? / 가짜사랑 열창 / 굿즈나 사라고"
+    short_t = "인간 진주 그거 편도가 가끔씩 주는 간식 아님?"
+
+    assert similarity(long_t, short_t) < 0.72, "자카드가 이미 걸렸다면 이 테스트는 무의미"
+    assert containment(long_t, short_t) > 0.9, "포함도가 포함 관계를 못 잡는다"
+
+    kept = dedupe_timeline([{"time": "01:27:00", "title": long_t},
+                            {"time": "01:29:00", "title": short_t}])
+    assert len(kept) == 1, f"포함 관계 중복이 안 걸렸다: {[k['title'] for k in kept]}"
+    assert kept[0]["time"] == "01:27:00", "더 풍부한 앞엣것이 남아야 한다"
+
+    # 짧은 제목까지 지우면 누락이 됩니다. 이 프로젝트는 과잉보다 누락이 더 나쁩니다.
+    tiny = [{"time": "02:40:00", "title": "하면 하지"},
+            {"time": "02:42:00", "title": "하면 하지 / 라면 냄새 같은 거야"}]
+    assert len(dedupe_timeline(tiny)) == 2, \
+        "짧은 제목은 우연한 포함이 잦아 남겨야 하는데 지워졌다"
+
+    # 서로 다른 사건은 당연히 둘 다 남아야 합니다.
+    diff = [{"time": "03:00:00", "title": "절반을 버려 물감 1980만 원 똥색 루프"},
+            {"time": "03:05:00", "title": "개떡이 98퍼 진돗개 골든리트리버 인간 스포이드"}]
+    assert len(dedupe_timeline(diff)) == 2, "다른 사건을 중복으로 지웠다"
+
+
 def test_partial_chat_is_not_reported_as_complete():
     """
     갓 올라온 VOD 는 채팅 다시보기가 아직 채워지는 중이라, 서버가 방송 중간에서
