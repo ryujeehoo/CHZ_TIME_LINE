@@ -13,8 +13,8 @@ const DEFAULTS = {
   engineUrl: 'http://127.0.0.1:8000',
   llmProvider: 'nvidia',
   llmModel: '',          // 비우면 엔진의 기본 모델 사용
-  maxPeaks: 400,
-  sensitivity: 2.0,      // 정답 8편 실측: 1.0 은 후보 11%p 를 버림
+  maxPeaks: 600,
+  sensitivity: 3.0,      // 정답 9편 실측: 3.0 에서 포화(98.6%). 2.0 은 1.6%p 손해
   chunkLead: 60,         // 피크 이전 여유(초)
   chunkDuration: 240,    // 구간 분석 길이(초)
   whisperModel: '',      // 비우면 엔진 기본값

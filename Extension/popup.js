@@ -10,8 +10,8 @@ const DEFAULTS = {
   apiKey: '',
   engineUrl: 'http://127.0.0.1:8000',
   llmProvider: 'nvidia',
-  maxPeaks: 400,
-  sensitivity: 2.0,
+  maxPeaks: 600,
+  sensitivity: 3.0,
 };
 
 const PROVIDER_HELP = {
