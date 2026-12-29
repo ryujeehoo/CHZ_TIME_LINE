@@ -334,6 +334,7 @@ def build_sections(timeline: list[dict], api_key, provider: str = "nvidia",
         "max_tokens": config.LLM_SECTION_MAX_TOKENS,
         "stream": False,
     }
+    llm_prompt.apply_thinking_mode(payload)
 
     # 추론 모델은 같은 입력에도 어떤 날은 사고 과정만 쓰다가 끝납니다.
     # 영상 하나에 한 번뿐인 호출이라 몇 번 더 물어보는 편이 쌉니다.

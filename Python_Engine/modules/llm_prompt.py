@@ -414,6 +414,26 @@ def format_data_for_llm(dialogue_log: list[dict], chat_log: list[dict],
 
 
 # ==================================================================== 호출
+# 사고 끄기 설정이 payload 에 넣는 키들. 400 이 오면 이것들만 빼고 다시 묻습니다.
+_THINKING_KEYS = ("reasoning_effort", "chat_template_kwargs")
+
+
+def apply_thinking_mode(payload: dict) -> dict:
+    """
+    추론형 모델의 '사고 과정'을 끕니다. payload 를 제자리에서 고치고 돌려줍니다.
+
+    두 가지를 같이 넣습니다. 모델마다 먹는 쪽이 달라서인데, 둘을 함께 보내도
+    거부당하지 않는 것은 실측으로 확인했습니다(config.LLM_THINKING 주석의 표).
+    모르는 키라고 400 을 내는 공급자가 있을 수 있어 _post_with_retry 가
+    그때는 이 키들만 빼고 한 번 더 묻습니다.
+    """
+    if config.LLM_THINKING != "off":
+        return payload
+    payload["reasoning_effort"] = "none"
+    payload["chat_template_kwargs"] = {"thinking": False}
+    return payload
+
+
 def _post_with_retry(url: str, pool: "KeyPool", payload: dict) -> dict[str, Any]:
     last_error: Exception | None = None
     attempts = max(config.LLM_MAX_RETRY, len(pool.keys))
@@ -473,6 +493,17 @@ def _post_with_retry(url: str, pool: "KeyPool", payload: dict) -> dict[str, Any]
             time.sleep(2.0 * (attempt + 1))
             continue
 
+        if (response.status_code == 400
+                and any(k in payload for k in _THINKING_KEYS)):
+            # 사고 끄기 키를 모르는 공급자일 수 있습니다. 그것만 빼고 한 번 더.
+            # (느려지더라도 통째로 실패하는 것보다는 낫습니다)
+            print("[llm] HTTP 400 - 사고 끄기 설정을 빼고 다시 시도합니다: "
+                  f"{response.text[:120]}")
+            for k in _THINKING_KEYS:
+                payload.pop(k, None)
+            last_error = LLMError("HTTP 400 (사고 끄기 설정 거부)")
+            continue
+
         raise LLMError(f"LLM 요청 실패 (HTTP {response.status_code}): {response.text[:200]}")
 
     raise LLMError(f"LLM 응답을 받지 못했습니다: {last_error}")
@@ -503,6 +534,7 @@ def generate_timeline_chapter(api_key: str,
         "max_tokens": config.LLM_MAX_TOKENS,
         "stream": False,
     }
+    apply_thinking_mode(payload)
     data = _post_with_retry(provider_cfg["url"], pool, payload)
     text, finish = _read_choice(data)
     parsed = extract_json_object(text or "")
