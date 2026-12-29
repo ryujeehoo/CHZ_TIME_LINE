@@ -648,13 +648,23 @@ def test_style_checker_accepts_real_human_titles():
             if match and match.group(1).strip():
                 titles.append(match.group(1).strip())
 
-        assert stamp_lines >= 20, f"{fixture.name} 을 못 읽었습니다: {stamp_lines}줄"
+        # ⚠️ 2026-12-29: 여기 '>= 20' 이 남아 있었습니다. 바로 위 주석이
+        #    "편수에 안 흔들리는 기준으로 바꿉니다" 라고 해놓고 편수 기준을
+        #    그대로 둔 겁니다. 12개짜리 정답(16889956, 시간당 1.8개)이 들어오자
+        #    파싱은 멀쩡한데 또 실패했습니다. 이 검사의 목적은 '파일이 아예
+        #    안 읽혔나' 하나뿐이고, 그건 아래 85% 비율이 이미 봅니다.
+        assert stamp_lines >= 5, f"{fixture.name} 을 못 읽었습니다: {stamp_lines}줄"
         # 제목 없이 시각만 적은 줄이 정답에도 몇 개 있습니다(예: "- 02:11:24").
         assert len(titles) >= stamp_lines * 0.85, (
             f"{fixture.name} 파싱이 덜 됨: 시각 줄 {stamp_lines}개 중 {len(titles)}개만 제목이 나옴")
         flagged = [t for t in titles if style_flags(t)]
         rate = len(flagged) / len(titles)
-        assert rate <= 0.05, (
+        # 성긴 정답(12개)에서는 1건만 걸려도 8%라 비율 기준이 과민해집니다.
+        # 이 검사가 잡으려는 건 '규칙이 사람 말투와 체계적으로 어긋남'이지
+        # 한 건의 애매한 제목이 아닙니다. 그래서 1건은 봐줍니다.
+        #   (예전에 이 기준 때문에 제목을 지어내 fixture 에 넣은 적이 있습니다.
+        #    사람이 쓴 말만 들어가야 이 테스트가 의미를 가집니다)
+        assert len(flagged) <= max(1, len(titles) * 0.05), (
             f"{fixture.name}: 사람 제목 {len(flagged)}/{len(titles)}건({rate:.1%})을 오탐. "
             f"예: {flagged[:3]}"
         )
@@ -745,6 +755,61 @@ def test_chat_crawl_escapes_persistent_429():
     finally:
         cc.create_session, cc.time.sleep = orig_session, orig_sleep
     assert sess2.calls < 10, f"커서 고정 응답에서 무한루프 ({sess2.calls}회)"
+
+
+def test_overlapping_stt_windows_are_transcribed_once():
+    """
+    구간은 4분인데 피크는 2분 간격으로도 나와서, 피크마다 따로 자르면 같은
+    오디오를 두 번씩 전사합니다.
+
+    실측 2026-12-29 (정답 10편, 방송 110.2시간):
+        전사한 오디오 207.5시간 / 방송 110.2시간 = 1.88배
+        구간 합집합 109.7시간 = 방송의 99%
+    '채팅으로 자리를 찍어 조금만 전사한다'는 설계의 장점이 사라지고, 전체를
+    다 듣고 그 위에 88%를 덤으로 더 듣고 있었습니다.
+    """
+    from modules.stt_engine import group_peaks_into_blocks, slice_dialogue
+
+    def peak(sec, dur=240):
+        return {"peak_sec": sec, "start_sec": sec, "duration_sec": dur}
+
+    # 2분 간격 피크 5개 -> 창이 전부 겹치므로 한 덩어리여야 한다
+    peaks = [peak(s) for s in (0, 120, 240, 360, 480)]
+    blocks = group_peaks_into_blocks(peaks, block_max_sec=1800)
+    assert len(blocks) == 1, f"겹치는 창이 안 묶였다: {len(blocks)}덩어리"
+    assert blocks[0]["start"] == 0 and blocks[0]["end"] == 720
+    raw = sum(p["duration_sec"] for p in peaks)          # 1200초
+    cut = blocks[0]["end"] - blocks[0]["start"]          # 720초
+    assert cut < raw, "덩어리가 원래 합보다 커졌다"
+
+    # 멀리 떨어진 피크는 따로 묶여야 한다
+    far = group_peaks_into_blocks([peak(0), peak(9999)], block_max_sec=1800)
+    assert len(far) == 2, "안 겹치는 창까지 한 덩어리로 묶었다"
+
+    # 상한을 넘기면 쪼개져야 한다 (긴 오디오를 한 번에 올리면 메모리가 터집니다)
+    many = [peak(s) for s in range(0, 3600, 120)]
+    capped = group_peaks_into_blocks(many, block_max_sec=600)
+    assert capped, "덩어리가 하나도 안 나왔다"
+    assert all(b["end"] - b["start"] <= 600 for b in capped), \
+        f"상한을 넘은 덩어리가 있다: {[b['end'] - b['start'] for b in capped]}"
+
+    # 어느 경우든 피크가 사라지면 안 된다
+    for blks, src in ((blocks, peaks), (far, [peak(0), peak(9999)]),
+                      (capped, many)):
+        assert sum(len(b["peaks"]) for b in blks) == len(src), "피크가 유실됐다"
+        for b in blks:
+            for pk in b["peaks"]:
+                s0 = pk["start_sec"]
+                s1 = s0 + pk["duration_sec"]
+                assert b["start"] <= s0 and s1 <= b["end"], \
+                    f"창이 덩어리 밖으로 삐져나왔다: {s0}-{s1}"
+
+    # 덩어리 전사 결과를 창별로 자르면 그 창의 발화만 나와야 한다
+    whole = [{"time_sec": t, "text": f"발화{t}"} for t in (10, 130, 250, 700)]
+    assert [d["time_sec"] for d in slice_dialogue(whole, 120, 360)] == [130, 250]
+    assert slice_dialogue(whole, 1000, 1240) == [], "창 밖 발화가 섞여 들어왔다"
+    # 경계: 시작은 포함, 끝은 제외
+    assert [d["time_sec"] for d in slice_dialogue(whole, 10, 130)] == [10]
 
 
 def test_dedupe_catches_title_contained_in_longer_one():

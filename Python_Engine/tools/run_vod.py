@@ -73,7 +73,8 @@ def main() -> int:
     ap.add_argument("--model")
     a = ap.parse_args()
 
-    key = config.NVIDIA_API_KEY or config.NVIDIA_API_KEY_2
+    key = (config._env_str("NVIDIA_API_KEY", "")
+           or config._env_str("NVIDIA_API_KEY_2", ""))
     if not key:
         print("NVIDIA_API_KEY 가 없습니다 (.env 확인)")
         return 1
@@ -94,7 +95,7 @@ def main() -> int:
     while th.is_alive():
         t = store.get(tid)
         if t:
-            msg = f"[{t.step}/4] {t.message}"
+            msg = f"[{t.current_step}/{t.total_steps}] {t.message}"
             if msg != last:
                 print(f"  {time.time() - t0:6.0f}s  {msg}", flush=True)
                 last = msg
@@ -102,7 +103,7 @@ def main() -> int:
     th.join()
 
     t = store.get(tid)
-    if not t or t.status != "done":
+    if not t or t.status != "success":
         print(f"\n실패: {getattr(t, 'error', '알 수 없음')}")
         return 1
 
