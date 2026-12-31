@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import io
 import json
 import subprocess
 import sys
@@ -48,6 +49,7 @@ from modules.downloader import build_headers, _MPD_NS
 from modules.utils import sec_to_hms
 
 OLLAMA = "http://localhost:11434"
+NVIDIA_VL_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 SHOT_DIR = config.BASE_DIR / "temp_audio" / "shots"
 
 ASK_PROMPT = (
@@ -115,8 +117,23 @@ def grab(url: str, sec: int, out: Path) -> bool:
         return False
 
 
-def ask_vlm(image: Path, model: str) -> str | None:
-    """Ollama 비전 모델에게 묻습니다. 꺼져 있으면 None."""
+def to_jpeg_b64(image: Path, width: int = 960, quality: int = 80) -> str:
+    """
+    보내기 전에 줄입니다. 720p PNG 는 764KB 라 base64 로 1MB 가 넘습니다.
+    실측: 960px JPEG q80 -> 101KB, base64 135KB.
+    """
+    from PIL import Image
+
+    im = Image.open(image).convert("RGB")
+    if im.width > width:
+        im = im.resize((width, int(im.height * width / im.width)))
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=quality)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+def ask_ollama(image: Path, model: str) -> str | None:
+    """집에 있는 Ollama 에게 묻습니다. 꺼져 있으면 None (GPU 를 깨우지 않음)."""
     try:
         payload = {
             "model": model,
@@ -124,11 +141,50 @@ def ask_vlm(image: Path, model: str) -> str | None:
             "images": [base64.b64encode(image.read_bytes()).decode()],
             "stream": False,
         }
-        r = requests.post(f"{OLLAMA}/api/generate", json=payload, timeout=180)
+        r = requests.post(f"{OLLAMA}/api/generate", json=payload, timeout=300)
         r.raise_for_status()
         return str((r.json() or {}).get("response") or "").strip()
     except requests.exceptions.ConnectionError:
         return None
+    except Exception as exc:
+        print(f"  물어보기 실패: {exc}")
+        return None
+
+
+def ask_nvidia(image: Path, model: str) -> str | None:
+    """
+    클라우드 비전 모델에게 묻습니다. GPU 도 설치도 필요 없습니다.
+
+    ⚠️ 2027-01-01 현재 이미지 경로가 503 입니다
+       ("content safety screening is temporarily unavailable").
+       텍스트 호출은 멀쩡하니 서버 쪽 문제입니다. 복구되면 그대로 돕니다.
+    """
+    key = (config._env_str("NVIDIA_API_KEY", "")
+           or config._env_str("NVIDIA_API_KEY_2", ""))
+    if not key:
+        print("  NVIDIA_API_KEY 가 없습니다.")
+        return None
+    b64 = to_jpeg_b64(image)
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": ASK_PROMPT},
+            {"type": "image_url",
+             "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}]}],
+        "max_tokens": 300, "temperature": 0.2, "stream": False,
+        # 추론 모델의 사고를 끕니다 (worklog/20 - 82초 -> 1.4초)
+        "reasoning_effort": "none",
+        "chat_template_kwargs": {"thinking": False},
+    }
+    try:
+        r = requests.post("https://integrate.api.nvidia.com/v1/chat/completions",
+                          headers={"Authorization": f"Bearer {key}",
+                                   "Content-Type": "application/json"},
+                          json=payload, timeout=180)
+        if r.status_code != 200:
+            print(f"  HTTP {r.status_code}: {r.text[:120]}")
+            return None
+        return str(r.json()["choices"][0]["message"]["content"]).strip()
     except Exception as exc:
         print(f"  물어보기 실패: {exc}")
         return None
@@ -141,8 +197,10 @@ def main() -> int:
     ap.add_argument("--peaks", type=int, default=0,
                     help="채팅 캐시의 피크를 고르게 N개 뽑아서")
     ap.add_argument("--height", default="720")
-    ap.add_argument("--ask", action="store_true", help="Ollama 비전 모델에게 묻기")
-    ap.add_argument("--model", default="llava", help="Ollama 비전 모델 이름")
+    ap.add_argument("--ask", action="store_true", help="비전 모델에게 화면 내용 묻기")
+    ap.add_argument("--where", default="ollama", choices=("ollama", "nvidia"),
+                    help="ollama = 집 GPU(무료·게임 중엔 피하기) / nvidia = 클라우드")
+    ap.add_argument("--model", default=None, help="비전 모델 이름")
     args = ap.parse_args()
 
     if args.at:
@@ -179,14 +237,17 @@ def main() -> int:
         print("화면 내용까지 보려면 --ask 를 붙이세요 (Ollama 가 켜져 있어야 합니다).")
         return 0
 
-    print(f"\n[묻기] {args.model}")
+    model = args.model or (NVIDIA_VL_MODEL if args.where == "nvidia" else "llava")
+    print(f"\n[묻기] {args.where} · {model}")
     for sec, path in shots:
-        answer = ask_vlm(path, args.model)
+        answer = (ask_nvidia(path, model) if args.where == "nvidia"
+                  else ask_ollama(path, model))
         if answer is None:
-            print("\nOllama 가 꺼져 있습니다. 그림은 저장해 뒀습니다.")
-            print(f"  켜는 법: ollama serve  (그리고 ollama pull {args.model})")
+            if args.where == "ollama":
+                print("\nOllama 가 꺼져 있습니다. 그림은 저장해 뒀습니다.")
+                print(f"  켜는 법: ollama serve  (그리고 ollama pull {model})")
             print(f"  저장 위치: {SHOT_DIR}")
-            return 0
+            return 1
         print(f"  {sec_to_hms(sec)}  {answer}")
     return 0
 

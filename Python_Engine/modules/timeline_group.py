@@ -319,12 +319,32 @@ def activity_words(vod_title: str) -> list[str]:
     return out[:6]
 
 
+def squash_repeats(sections: list[dict]) -> list[dict]:
+    """
+    바로 이어지는 같은 제목을 하나로 합칩니다.
+
+    ⚠️ 14865344 실측: 【 래프트 】 가 여덟 번 연속으로 나온 벌이 있었습니다.
+       그건 섹션이 아니라 같은 말의 반복이라 묶음 역할을 못 합니다.
+    """
+    out: list[dict] = []
+    for sec in sections:
+        title = str(sec.get("title") or "").strip()
+        if out and str(out[-1].get("title") or "").strip() == title:
+            continue
+        out.append(sec)
+    return out
+
+
 def score_sections(sections: list[dict], words: list[str]) -> tuple[int, int]:
     """
-    (활동명을 담은 섹션 수, 전체 섹션 수) 로 점수를 냅니다.
+    (활동명을 담은 섹션 수, 서로 다른 제목 수) 로 점수를 냅니다.
 
     방송 제목에 나온 활동이 섹션 제목에 하나도 없으면 그 방송의 주 활동을
     통째로 놓친 것입니다. 그래서 그 개수를 1순위로 봅니다.
+
+    ⚠️ 2순위를 '전체 섹션 수' 로 했다가 회귀를 냈습니다. 14865344 에서
+       【 래프트 】 ×8 이 들어간 11개짜리가 3개짜리를 이겨버렸습니다.
+       많다고 좋은 게 아니라 **서로 달라야** 좋습니다.
     """
     if not sections:
         return (0, 0)
@@ -333,7 +353,8 @@ def score_sections(sections: list[dict], words: list[str]) -> tuple[int, int]:
         title = str(sec.get("title") or "")
         if any(w in title for w in words):
             hit += 1
-    return (hit, len(sections))
+    distinct = len({str(s.get("title") or "").strip() for s in sections})
+    return (hit, distinct)
 
 
 def resolve_section_model(provider: str, model: str | None) -> tuple[str, str | None]:
@@ -430,6 +451,7 @@ def build_sections(timeline: list[dict], api_key, provider: str = "nvidia",
             print(f"[section] {attempt + 1}회차 실패: {exc}")
 
     if best:
+        best = squash_repeats(best)
         if words and best_score[0] == 0:
             # 못 잡았어도 섹션 자체는 내보냅니다. 없는 것보다는 낫습니다.
             print(f"[section] 방송 제목의 활동({', '.join(words)})을 "

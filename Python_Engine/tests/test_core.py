@@ -640,6 +640,28 @@ def test_activity_words_and_section_scoring():
         [{"title": "a"}, {"title": "b"}, {"title": "c"}], words)
     assert score_sections([], words) == (0, 0)
 
+    # ⚠️ 2순위를 '전체 섹션 수' 로 했다가 회귀를 냈습니다. 14865344 에서
+    #    【 래프트 】×8 이 들어간 11개짜리가 3개짜리를 이겼습니다.
+    #    많다고 좋은 게 아니라 서로 달라야 좋습니다.
+    fish = ["낚시", "방법"]
+    many = [{"title": "저챗"}] + [{"title": "래프트"}] * 8 + [{"title": "저챗"}] * 2
+    few = [{"title": "저챗"}, {"title": "래프트"}, {"title": "낚시 방법"}]
+    assert score_sections(many, fish) == (0, 2)
+    assert score_sections(few, fish) == (1, 3)
+    assert score_sections(few, fish) > score_sections(many, fish)
+
+
+def test_squash_repeats_merges_consecutive_sections():
+    """바로 이어지는 같은 섹션 제목은 묶음 역할을 못 하므로 합칩니다."""
+    from modules.timeline_group import squash_repeats
+
+    many = [{"title": "저챗"}] + [{"title": "래프트"}] * 8 + [{"title": "저챗"}] * 2
+    assert [s["title"] for s in squash_repeats(many)] == ["저챗", "래프트", "저챗"]
+    # 떨어져 있는 같은 제목은 그대로 둡니다 (저챗 -> 게임 -> 저챗 은 정상)
+    apart = [{"title": "저챗"}, {"title": "래프트"}, {"title": "저챗"}]
+    assert len(squash_repeats(apart)) == 3
+    assert squash_repeats([]) == []
+
 
 def test_chat_author_prefix_is_stripped_but_parens_survive():
     """
