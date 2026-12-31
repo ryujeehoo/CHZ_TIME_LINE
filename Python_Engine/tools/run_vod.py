@@ -71,6 +71,8 @@ def main() -> int:
     ap.add_argument("--max-peaks", type=int)
     ap.add_argument("--sensitivity", type=float)
     ap.add_argument("--model")
+    ap.add_argument("--skip-stt", action="store_true",
+                    help="채팅만 모드 - 오디오와 음성 분석을 건너뜁니다")
     a = ap.parse_args()
 
     key = (config._env_str("NVIDIA_API_KEY", "")
@@ -87,6 +89,7 @@ def main() -> int:
         "task_id": tid, "vod_url": url, "api_key": key,
         "provider": "nvidia", "model": a.model,
         "max_peaks": a.max_peaks, "sensitivity": a.sensitivity,
+        "skip_stt": a.skip_stt or None,
     }, daemon=True)
 
     t0 = time.time()

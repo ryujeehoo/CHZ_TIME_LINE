@@ -34,6 +34,10 @@ def main() -> int:
     ap.add_argument("audio")
     ap.add_argument("--start", type=int, default=1800)
     ap.add_argument("--dur", type=int, default=240)
+    ap.add_argument("--model", default=None,
+                    help="whisper 모델 (기본: config.WHISPER_MODEL)")
+    ap.add_argument("--no-diarize", action="store_true",
+                    help="화자분리를 빼고 잽니다")
     args = ap.parse_args()
 
     audio_path = Path(args.audio)
@@ -48,9 +52,13 @@ def main() -> int:
 
     import whisperx
 
-    engine = stt_engine.WhisperXEngine()
+    engine = stt_engine.WhisperXEngine(model_name=args.model)
+    if args.no_diarize:
+        engine.diarization_enabled = False
     engine.load_models(lambda *a, **k: None)
-    print(f"[모델] {config.WHISPER_MODEL} · device={engine.device}")
+    if args.no_diarize:
+        engine.diarize_model = None
+    print(f"[모델] {args.model or config.WHISPER_MODEL} · device={engine.device}")
     print(f"[화자분리] 사용 가능: {engine.diarize_model is not None}\n")
 
     audio = whisperx.load_audio(str(chunk))

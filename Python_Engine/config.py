@@ -293,6 +293,31 @@ WHISPER_MODEL = _env_str("CHZZK_WHISPER_MODEL", "large-v2")   # medium 으로 �
 WHISPER_LANGUAGE = _env_str("CHZZK_WHISPER_LANG", "ko")
 WHISPER_BATCH_SIZE = _env_int("CHZZK_WHISPER_BATCH", 4)       # VRAM 부족 시 자동으로 더 낮춥니다
 WHISPER_COMPUTE_TYPE = _env_str("CHZZK_COMPUTE_TYPE", "")     # 비우면 자동 선택
+# ------------------------------------------------------------------
+# 채팅만 모드 - 오디오와 음성 분석을 통째로 건너뜁니다.
+#
+# 2026-12-31 실측: 사람이 쓴 정답 제목의 근거가 어디에 있는지 쟀더니
+# (tools/source_of_titles.py, 정답 4편 371개)
+#
+#     채팅에 근거가 있는 제목   68.2%
+#     음성에 근거가 있는 제목   41.2%
+#     음성에만 있는 제목        11.9%   <- 끄면 잃는 몫
+#     양쪽 다 없는 제목         19.9%   <- 화면을 봐야 아는 것
+#
+# 고유명사는 채팅 쪽이 압도적입니다("계토 스구루", "상탈 펩" 은 채팅에
+# 그대로 있고 음성 점수는 0.00). STT 가 고유명사를 못 알아듣기 때문입니다.
+#
+# 음성 분석이 파이프라인 시간의 78% 인데 고유 기여는 12% 라서, 먼저 채팅만
+# 으로 한 번 뽑고 안 풀린 구간만 음성으로 보강하는 편이 낫습니다.
+#
+#   6시간 방송 기준: 채팅45초 + 오디오90초 + 음성32분 + 소제목7분 = 41분
+#                 -> 채팅45초 +                    소제목7분 =  8분
+#
+# 발화 없이 채팅만 줘도 LLM 이 제목을 만드는 것은 확인했습니다
+# (14865344 8구간 8/8 성공, 구간당 1.6초).
+# ------------------------------------------------------------------
+SKIP_STT = _env_bool("CHZZK_SKIP_STT", False)
+
 ENABLE_DIARIZATION = _env_bool("CHZZK_DIARIZATION", True)     # 화자 분리 (HF 토큰 필요)
 HF_TOKEN = _env_str("HF_TOKEN", "") or _env_str("HUGGINGFACE_TOKEN", "")
 

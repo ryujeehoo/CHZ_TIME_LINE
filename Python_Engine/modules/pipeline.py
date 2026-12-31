@@ -39,7 +39,8 @@ def run_pipeline(task_id: str, vod_url: str, api_key: str,
                  provider: str = "nvidia", model: str | None = None,
                  max_peaks: int | None = None, sensitivity: float | None = None,
                  chunk_lead: int | None = None, chunk_duration: int | None = None,
-                 whisper_model: str | None = None) -> None:
+                 whisper_model: str | None = None,
+                 skip_stt: bool | None = None) -> None:
     """백그라운드 스레드에서 실행되는 본체. 예외는 여기서 모두 흡수합니다."""
     audio_path: str | None = None
 
@@ -139,19 +140,35 @@ def run_pipeline(task_id: str, vod_url: str, api_key: str,
                       f"(현재 {len(peaks)}개 · 약 {len(peaks)/expected*100:.0f}% 커버). "
                       f"더 촘촘히 원하면 설정의 '최대 타임라인' 값을 올리세요.")
 
-        # ---------------------------------------------------- 2단계: 오디오
-        store.set_step(task_id, 2, "오디오 다운로드를 시작합니다...")
-        guard()
-        audio_path = downloader.download_audio(vod_url, video_no, progress(2), cancelled)
-        guard()
+        # ---------------------------------------------- 2·3단계 (채팅만 모드면 건너뜀)
+        chat_only = config.SKIP_STT if skip_stt is None else bool(skip_stt)
 
-        # ---------------------------------------------------- 3단계: STT
-        store.set_step(task_id, 3, f"AI 음성 분석 준비 중... (총 {len(peaks)}개 구간)")
-        stt_results = stt_engine.run_stt_on_peaks(
-            audio_path, peaks, progress(3), cancelled, whisper_model,
-            video_no=video_no,
-        )
-        guard()
+        if chat_only:
+            # 음성 없이 채팅만으로 갑니다. 왜 이래도 되는지는 config.SKIP_STT 주석.
+            # 피크마다 빈 발화 목록을 주면 LLM 은 채팅만 보고 제목을 만듭니다.
+            store.set_step(task_id, 2, "채팅만 모드 - 오디오를 받지 않습니다")
+            store.set_step(task_id, 3, "채팅만 모드 - 음성 분석을 건너뜁니다")
+            store.log(task_id, "채팅만 모드: 음성에만 있는 사건(약 12%)은 놓칩니다. "
+                               "대신 음성 분석 시간을 통째로 아낍니다.")
+            # run_stt_on_peaks 와 같은 모양이어야 합니다:
+            #   { peak_sec(int): {"peak": 원본피크, "dialogue": [...] } }
+            stt_results = {pk["peak_sec"]: {"peak": pk, "dialogue": []}
+                           for pk in peaks}
+            guard()
+        else:
+            # ------------------------------------------------ 2단계: 오디오
+            store.set_step(task_id, 2, "오디오 다운로드를 시작합니다...")
+            guard()
+            audio_path = downloader.download_audio(vod_url, video_no, progress(2), cancelled)
+            guard()
+
+            # ------------------------------------------------ 3단계: STT
+            store.set_step(task_id, 3, f"AI 음성 분석 준비 중... (총 {len(peaks)}개 구간)")
+            stt_results = stt_engine.run_stt_on_peaks(
+                audio_path, peaks, progress(3), cancelled, whisper_model,
+                video_no=video_no,
+            )
+            guard()
 
         # ---------------------------------------------------- 4단계: LLM
         store.set_step(task_id, 4, "타임라인 소제목 생성 중...")
@@ -185,6 +202,7 @@ def run_pipeline(task_id: str, vod_url: str, api_key: str,
             "total_duration_sec": meta["duration_sec"],
             "chat_count": len(chat_log),
             "peak_count": len(peaks),
+            "chat_only": chat_only,
             "timeline": timeline,
             "sections": sections,
         })
