@@ -117,6 +117,13 @@ def run_pipeline(task_id: str, vod_url: str, api_key: str,
         )
         promoted = trigger_learner.save_learned(discovered)
         extra_aliases = trigger_learner.active_aliases([d["name"] for d in discovered])
+
+        # 채팅을 캐시에 남깁니다. STT·LLM 은 캐시하면서 채팅만 안 하고 있었습니다.
+        # 45초면 다시 받긴 하지만, 캐시가 없으면 "왜 이 사건을 놓쳤나" 를 나중에
+        # 조사할 수가 없습니다. 실제로 주인장이 "유튜브 얘기가 빠졌다" 고 짚었을 때
+        # 받아둔 채팅이 없어서 확인을 못 했습니다 (2026-12-31).
+        # tools/baseline.py 와 같은 형식({meta, chat, extra})이라 서로 읽힙니다.
+        _save_chat_cache(video_no, meta, chat_log, extra_aliases)
         if discovered:
             store.log(task_id, "채팅에서 이름 후보 학습: "
                                + ", ".join(d["name"] for d in discovered[:6]))
@@ -218,6 +225,24 @@ def run_pipeline(task_id: str, vod_url: str, api_key: str,
 
 
 # ==================================================================== 4단계 상세
+def _save_chat_cache(video_no: str, meta: dict, chat_log: list[dict],
+                     extra: dict | None) -> None:
+    """
+    받아온 채팅을 캐시에 남깁니다. 실패해도 파이프라인은 그대로 갑니다.
+
+    형식은 tools/baseline.py 와 같습니다: {"meta":..., "chat":..., "extra":...}
+    그래야 기준선 측정·채점 도구들이 같은 파일을 읽습니다.
+    """
+    try:
+        path = Path(config.CACHE_DIR) / f"chat_{video_no}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(
+            {"meta": meta, "chat": chat_log, "extra": extra or {}},
+            ensure_ascii=False), encoding="utf-8")
+    except Exception as exc:
+        print(f"[pipeline] 채팅 캐시를 남기지 못했습니다: {exc}")
+
+
 def _llm_cache_path(video_no: str | None, model: str | None) -> Path | None:
     """창별 LLM 결과 캐시. STT 캐시와 같은 자리, 같은 이유입니다."""
     if not video_no:
