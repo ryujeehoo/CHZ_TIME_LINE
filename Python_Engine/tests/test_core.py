@@ -651,6 +651,33 @@ def test_activity_words_and_section_scoring():
     assert score_sections(few, fish) > score_sections(many, fish)
 
 
+def test_activity_spans_ignores_passing_mentions():
+    """
+    활동 이름만 "반드시 넣어라" 고 시켰더니 16937979 에서 【 트위치밈 월드컵 】
+    이 01:05 에 열렸습니다. 실제 시작은 02:43 입니다. 채팅의 "월드컵" 17건은
+    02:20~04:30 에 몰려 있고 01:10 에는 지나가는 말 1건뿐이었는데, 그 1건을
+    보고 거기에 연 것입니다. 몇 건 이상 몰린 구간만 후보로 줍니다.
+    """
+    from modules.timeline_group import activity_spans
+
+    chat = (
+        [{"content": "그거 월드컵으로 알아보는거임?", "offset_ms": 4200 * 1000}]  # 지나가는 말
+        + [{"content": f"월드컵 ㅋㅋ {i}", "offset_ms": (8600 + i) * 1000}
+           for i in range(4)]                                          # 몰린 곳
+        + [{"content": "ㅋㅋㅋ", "offset_ms": 100 * 1000}]
+    )
+    spans = activity_spans(chat, ["월드컵"], bucket=600, min_hits=2)
+    assert len(spans) == 1, spans
+    start, end = spans[0]
+    assert start <= 8600 < end          # 몰린 곳은 들어오고
+    assert not (start <= 4200 < end)    # 지나가는 말 한 건은 빠집니다
+
+    # 활동어가 없거나 채팅이 없으면 힌트를 안 붙입니다 (빈 목록)
+    assert activity_spans(chat, []) == []
+    assert activity_spans(None, ["월드컵"]) == []
+    assert activity_spans([], ["월드컵"]) == []
+
+
 def test_squash_repeats_merges_consecutive_sections():
     """바로 이어지는 같은 섹션 제목은 묶음 역할을 못 하므로 합칩니다."""
     from modules.timeline_group import squash_repeats

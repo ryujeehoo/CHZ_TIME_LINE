@@ -335,6 +335,41 @@ def squash_repeats(sections: list[dict]) -> list[dict]:
     return out
 
 
+def activity_spans(chat_log: list[dict] | None, words: list[str],
+                   bucket: int = 600, min_hits: int = 2) -> list[tuple[int, int]]:
+    """
+    활동 이름이 채팅에 몰리는 시간대를 찾습니다.
+
+    ⚠️ 활동 이름만 "반드시 넣어라" 고 시켰더니 16937979 에서 【 트위치밈 월드컵 】
+       이 01:05 에 열렸습니다. 실제 시작은 02:43 입니다. 채팅의 "월드컵" 17건을
+       10분 단위로 세어보면 03:30(4) · 03:50(4) · 02:20(2) · 02:30(2) 에 몰려
+       있고 01:10 에는 지나가는 말 1건뿐입니다. 그 1건을 보고 거기에 연 것입니다.
+       -> 몇 건 이상 몰린 구간만 후보로 줍니다.
+    """
+    if not chat_log or not words:
+        return []
+    counts: dict[int, int] = {}
+    for chat in chat_log:
+        text = str(chat.get("content") or chat.get("message") or "")
+        if not any(w in text for w in words):
+            continue
+        sec = int(chat.get("offset_ms", 0)) // 1000
+        counts[sec // bucket] = counts.get(sec // bucket, 0) + 1
+
+    hot = sorted(b for b, n in counts.items() if n >= min_hits)
+    if not hot:
+        return []
+    spans: list[tuple[int, int]] = []
+    start = prev = hot[0]
+    for b in hot[1:]:
+        if b - prev > 1:                 # 한 칸 넘게 벌어지면 다른 구간
+            spans.append((start * bucket, (prev + 1) * bucket))
+            start = b
+        prev = b
+    spans.append((start * bucket, (prev + 1) * bucket))
+    return spans
+
+
 def score_sections(sections: list[dict], words: list[str]) -> tuple[int, int]:
     """
     (활동명을 담은 섹션 수, 서로 다른 제목 수) 로 점수를 냅니다.
@@ -395,6 +430,17 @@ def build_sections(timeline: list[dict], api_key, provider: str = "nvidia",
                      + "\n→ 이 활동을 한 구간이 반드시 섹션에 있어야 해. "
                        "소제목에 그 말이 안 보여도, 준비·세팅·시작 얘기가 오가는 "
                        "대목을 찾아서 그 활동 이름으로 섹션을 열어.")
+            spans = activity_spans(chat_log, words)
+            if spans:
+                # 위치까지 일러주지 않으면 엉뚱한 데 엽니다(01:05 vs 실제 02:43).
+                where = " , ".join(f"{sec_to_hms(a)}~{sec_to_hms(b)}" for a, b in spans)
+                # ⚠️ "이 안에서 시작해, 밖에 열지 마" 라고만 했더니 다른 섹션까지
+                #    안 만들어서 5개가 1~2개로 줄었습니다. 범위 제약은 그 활동
+                #    섹션 하나에만 건다고 똑똑히 밝혀야 합니다.
+                head += (f"\n→ 시청자가 그 활동을 입에 올린 때: {where}\n"
+                         "   **그 활동 이름을 단 섹션만** 이 범위 안에서 시작해.\n"
+                         "   나머지 섹션은 평소대로 소재가 바뀌는 곳마다 나눠. "
+                         "이 범위와 상관없이 만들어.")
         listing = f"{head}\n\n{listing}"
 
     # 섹션만 다른 모델을 쓸 수 있습니다. 소제목용 소형 모델은 이 일을 못 합니다
