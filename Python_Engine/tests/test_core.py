@@ -716,6 +716,19 @@ def test_chat_author_prefix_is_stripped_but_parens_survive():
     assert strip_chat_author("루이에욤: 추네 배고파", {"루이에욤"}) == "추네 배고파"
     assert strip_chat_author("루이에욤: 추네 배고파", {"딴사람"}) == "루이에욤: 추네 배고파"
 
+    # 주인장이 두 번째로 찾아낸 꼴: 콜론도 괄호도 없이 그냥 붙습니다.
+    #   "02:48:00 LOWSCREAM 더빙 개잘하시네"
+    #   (LOWSCREAM 이 실제 작성자이고 02:48:05 에 "더빙 개잘하시네" 를 쳤습니다)
+    # 이건 이름 목록이 있어야만 가립니다.
+    names = {"LOWSCREAM", "쌍룡냥이"}
+    assert strip_chat_author("LOWSCREAM 더빙 개잘하시네", names) == "더빙 개잘하시네"
+    # 짐작으로 떼면 안 됩니다 - 목록이 없으면 그대로 둡니다
+    assert strip_chat_author("LOWSCREAM 더빙 개잘하시네") == "LOWSCREAM 더빙 개잘하시네"
+    # 이름이 곧 사건인 제목은 살립니다 (떼면 "등장" 만 남아 뜻이 없음)
+    assert strip_chat_author("쌍룡냥이 등장", names) == "쌍룡냥이 등장"
+    # 목록에 없는 이름(스트리머 등)은 안 건드립니다
+    assert strip_chat_author("해블린 보바통", names) == "해블린 보바통"
+
 
 def test_style_checker_accepts_real_human_titles():
     """
@@ -1644,16 +1657,23 @@ def test_window_can_yield_multiple_events():
     assert len(legacy) == 1
 
 
-def test_peak_sec_anchors_to_minute_start():
+def test_peak_sec_refines_to_seconds_without_overshooting():
     """
-    회귀: peak_sec 은 '채팅이 터진 그 분의 시작'이어야 한다. (minute * 60)
+    peak_sec 은 초 단위로 당기되, **사건보다 늦어서는 안 된다**.
 
-    시청자는 사건이 끝난 뒤에 웃는다. 그래서 ㅋㅋ 가 실제로 가장 몰린 지점을
-    기준으로 재면 사람이 찍은 시각이 25~31초 앞에 있다. 분의 시작을 쓰면
-    그만큼 자동으로 당겨져서 편차가 0초가 된다. (실측 중앙값 +0초)
+    이 테스트는 원래 "peak_sec 은 항상 분 경계여야 한다" 였습니다.
+    근거가 "분의 시작을 쓰면 편차가 0초(실측)" 였는데, 2027-01-01 에 정답
+    744개로 직접 재보니 **분 경계는 정답보다 중앙 27초 이릅니다**. 정답의
+    90.6% 가 초를 가지고 있고 그 초 자리가 거의 고르게 퍼져 있어서(평균
+    26.9초), 분 경계로 내리는 한 평균 27초가 일러지는 건 산수입니다.
+    옛 근거가 무엇을 쟀는지는 모르겠으나 이 수치와 맞지 않습니다.
 
-    이걸 '그 분의 채팅 최대 지점' 같은 걸로 바꾸면 상쇄가 깨져 30초쯤 뒤로
-    밀린다. 우연히 맞은 값이 아니라 보정 역할을 하고 있다.
+    주인장: "앵간하면 앞에 있어야해 사건보다 이른 시간에 타임라인이 찍혀야해
+    앵간하면 나는 플마 5초에서 이른10초 정도가 베스트라고 봐"
+
+    그래서 지켜야 할 성질이 '분 경계' 자체가 아니라 두 가지로 바뀌었습니다:
+      1) 밋밋한 구간은 건드리지 않는다 (분 경계는 '절대 안 지나친다'는 장점)
+      2) 당기더라도 사건 시작을 넘어가지 않는다
     """
     chat = []
     # 12분대에 채팅이 몰리되, 몰림의 무게중심은 분 후반부에 둔다.
@@ -1670,12 +1690,30 @@ def test_peak_sec_anchors_to_minute_start():
 
     peaks = analyze_chat_peaks(chat, 50, 1.0)
     assert peaks, "피크가 하나도 안 잡혔다"
-    for peak in peaks:
-        assert peak["peak_sec"] % 60 == 0, (
-            f"peak_sec {peak['peak_sec']} 이 분 경계가 아니다. "
-            "ㅋㅋ 지연 상쇄가 깨진다 (worklog/15 참고)"
+
+    # 이 합성 데이터에서 사건은 700초부터입니다(그때부터 ㅋㅋ 가 쏟아짐).
+    spike = [p for p in peaks if 660 <= p["peak_sec"] <= 760]
+    assert spike, f"몰린 구간을 못 잡음: {[p['peak_sec'] for p in peaks]}"
+    for peak in spike:
+        assert peak["peak_sec"] <= 700, (
+            f"peak_sec {peak['peak_sec']} 이 사건 시작(700초)을 지나쳤다. "
+            "클릭하면 이미 지난 장면이 나온다"
         )
-        assert peak["peak_sec"] == peak["minute"] * 60
+
+    # 분석 구간은 분 경계 기준 그대로여야 합니다. 여기까지 밀리면 STT 가
+    # 들을 범위와 채팅을 자를 범위가 같이 어긋납니다.
+    for peak in peaks:
+        assert peak["anchor_sec"] % 60 == 0, (
+            f"anchor_sec {peak['anchor_sec']} 이 분 경계가 아니다")
+        assert peak["anchor_sec"] == peak["minute"] * 60
+        assert peak["start_sec"] <= peak["peak_sec"] <= peak["end_sec"], (
+            "보여줄 시각이 분석 구간 밖으로 나갔다")
+
+    # 밋밋한 구간(배경 채팅만 있는 분)은 분 경계 그대로 둡니다.
+    flat = [p for p in peaks if not (660 <= p["peak_sec"] <= 760)]
+    for peak in flat:
+        assert peak["peak_sec"] == peak["minute"] * 60, (
+            f"밋밋한 {peak['minute']}분을 건드렸다 -> {peak['peak_sec']}")
 
 
 def test_merge_gap_smaller_than_human_spacing():

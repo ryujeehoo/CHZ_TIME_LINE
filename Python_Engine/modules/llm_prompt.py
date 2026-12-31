@@ -414,8 +414,20 @@ def format_data_for_llm(dialogue_log: list[dict], chat_log: list[dict],
     lines.append("")
     lines.append("[시청자 채팅 기록]")
     if chat_log:
+        # ⚠️ 작성자 이름을 같이 주면 제목에 그대로 묻어 나옵니다.
+        #    주인장이 결과물에서 두 번 찾아냈습니다:
+        #      "다음팟tv: 애기랑 애기엄마 타있는 좌석 다른곳 보냈는데"
+        #      "LOWSCREAM 더빙 개잘하시네"   <- 콜론도 없이 붙음
+        #    두 번째는 title_style.polish() 의 "닉:" 떼기로도 못 잡습니다.
+        #    애초에 안 주는 게 맞습니다. 누가 말했는지가 중요한 스트리머·매니저는
+        #    hints 의 insider_chats 로 따로 넘어갑니다.
         for c in chat_log:
-            lines.append(f"[{c.get('time', '')}] {c.get('author', '익명')}: {c.get('content', '')}")
+            role = str(c.get("role") or "")
+            who = ""
+            if role and role != "common_user":
+                # 방송 주인·매니저·놀러 온 스트리머는 누가 말했는지가 신호입니다.
+                who = f"{c.get('author', '')}(방송쪽): "
+            lines.append(f"[{c.get('time', '')}] {who}{c.get('content', '')}")
     else:
         lines.append("(채팅 없음)")
 

@@ -10,6 +10,7 @@ pandas 없이 순수 파이썬으로 통계를 계산합니다.
 """
 from __future__ import annotations
 
+import bisect
 import json
 import re
 import time
@@ -248,6 +249,62 @@ _LAUGH_RE = re.compile(config.LAUGH_PATTERN)
 _ARRIVAL_RE = re.compile(config.ARRIVAL_PATTERN)
 
 
+# ------------------------------------------------------------------ 초 보정
+# 사람이 쓴 정답 744개 중 **90.6% 가 초를 가지고 있습니다**(분 경계는 9.4%뿐).
+# 초 자리는 거의 고르게 퍼져 있어(평균 26.9초) 분 경계로 내리면 구조적으로
+# 평균 27초가 일러집니다. 주인장: "앵간하면 앞에 있어야해 ... 플마 5초에서
+# 이른 10초 정도가 베스트" (2027-01-01).
+#
+# 정답 732개 주변 채팅 밀도를 재보니 최고점이 **정답보다 +15초 뒤**였습니다:
+#   -90~-10초 1.07~1.25 (평탄)  /  0초 1.34  /  +10초 1.99 (최고)  /  +20초 1.74
+# worklog/15 가 "되찾을 체계적 편차가 없다" 고 한 것은 분 단위로만 봤기 때문입니다.
+#
+# ⚠️ 아래 숫자는 정답 10편으로 고른 값입니다. 다른 방송에서 그대로 들을지는
+#    확인하지 않았습니다.
+PEAK_REFINE_WINDOW = 30      # 몇 초짜리 창으로 몰린 정도를 세는지
+PEAK_REFINE_SPAN = 45        # 분 경계에서 앞뒤로 몇 초까지 뒤지는지
+PEAK_REFINE_LAG = 10         # 찾은 최고점에서 몇 초 당기는지 (반응보다 사건이 앞섬)
+PEAK_REFINE_SHARPNESS = 1.8  # 최고점이 그 범위 평균의 몇 배는 돼야 믿는지
+
+
+def _refine_peak_sec(sorted_secs: list[int], minute_sec: int) -> int:
+    """
+    분 경계 피크를 초 단위로 당깁니다. 뚜렷하지 않으면 분 경계 그대로 둡니다.
+
+    주인장 기준으로 잰 값 (정답 732개, 지나침 = 클릭하면 이미 지나간 것):
+
+                              베스트(-10~+5초)   쓸만(-30~+5초)   지나침   중앙
+      분 경계 그대로                 24.2%           60.9%        0.0%   -27초
+      항상 보정                      32.0%           51.1%       11.7%   -17초
+      뚜렷할 때만 (이 함수)           32.7%           61.1%        5.7%   -20초
+
+    '뚜렷할 때만' 이 핵심입니다. 그게 없으면 쓸만한 것(61%)을 10%p 깎아먹습니다.
+    """
+    if not sorted_secs:
+        return minute_sec
+
+    best = None
+    best_n = -1
+    total = 0
+    tries = 0
+    for u in range(minute_sec - PEAK_REFINE_SPAN, minute_sec + PEAK_REFINE_SPAN + 1, 2):
+        lo = bisect.bisect_left(sorted_secs, u)
+        hi = bisect.bisect_right(sorted_secs, u + PEAK_REFINE_WINDOW)
+        n = hi - lo
+        total += n
+        tries += 1
+        if n > best_n:
+            best_n = n
+            best = u
+
+    if best is None or tries == 0:
+        return minute_sec
+    # 밋밋하면 손대지 않습니다. 분 경계는 '절대 안 지나친다' 는 장점이 있습니다.
+    if best_n < (total / tries) * PEAK_REFINE_SHARPNESS:
+        return minute_sec
+    return max(0, best - PEAK_REFINE_LAG)
+
+
 def analyze_chat_peaks(chat_log: list[dict],
                        max_peaks: int | None = None,
                        sensitivity: float | None = None,
@@ -278,6 +335,9 @@ def analyze_chat_peaks(chat_log: list[dict],
     aliases = dict(config.load_streamer_aliases())
     if extra_aliases:
         aliases.update(extra_aliases)      # 학습으로 새로 알게 된 이름
+
+    # 초 보정에 쓸 정렬된 초 목록 (분 경계를 초 단위로 당깁니다)
+    sorted_secs = sorted(int(c.get("offset_ms", 0)) // 1000 for c in chat_log)
 
     # ---- 분당 집계 -------------------------------------------------
     last_minute = max(c["minute"] for c in chat_log)
@@ -401,9 +461,14 @@ def analyze_chat_peaks(chat_log: list[dict],
     selected.sort(key=lambda p: p["peak_sec"])
 
     for peak in selected:
+        # 분석 구간(STT 로 들을 범위, 채팅을 자를 범위)은 분 경계 기준 그대로입니다.
         peak["start_sec"] = max(0, peak["peak_sec"] - chunk_lead)
         peak["duration_sec"] = chunk_duration
         peak["end_sec"] = peak["start_sec"] + chunk_duration
+        # 구간을 다 정한 뒤에 '보여줄 시각' 만 초 단위로 당깁니다.
+        # 여기서 당기지 않고 peak_sec 자체를 바꾸면 들을 구간까지 같이 밀립니다.
+        peak["anchor_sec"] = peak["peak_sec"]          # 분 경계 (구간의 기준)
+        peak["peak_sec"] = _refine_peak_sec(sorted_secs, peak["peak_sec"])
         peak["time"] = sec_to_hms(peak["peak_sec"])
     return selected
 

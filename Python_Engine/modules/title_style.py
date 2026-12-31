@@ -181,19 +181,28 @@ def strip_chat_author(title: str, authors: set[str] | None = None) -> str:
     """
     if not title:
         return ""
-    m = _CHAT_AUTHOR_PREFIX.match(str(title))
-    if not m:
-        return str(title)
+    text = str(title)
+    m = _CHAT_AUTHOR_PREFIX.match(text)
+    if m:
+        who = m.group("who")
+        if authors is not None and who not in authors:
+            return text
+        rest = text[m.end():].strip()
+        # 떼고 나서 제목이라 할 만큼 남아야 합니다.
+        return rest if len(rest) >= 4 else text
 
-    who = m.group("who")
-    if authors is not None and who not in authors:
-        return str(title)
-
-    rest = str(title)[m.end():].strip()
-    # 떼고 나서 제목이라 할 만큼 남아야 합니다.
-    if len(rest) < 4:
-        return str(title)
-    return rest
+    # 콜론도 괄호도 없이 그냥 붙는 경우가 있습니다.
+    #   "LOWSCREAM 더빙 개잘하시네"  (실제 작성자가 LOWSCREAM, 02:48:05)
+    # 이건 이름 목록이 있어야만 가립니다. 짐작으로 떼면 "쌍룡냥이 등장" 처럼
+    # 이름이 곧 사건인 제목까지 망칩니다.
+    if not authors:
+        return text
+    head = text.split(maxsplit=1)
+    if len(head) == 2 and head[0] in authors:
+        rest = head[1].strip()
+        if len(rest) >= 4:
+            return rest
+    return text
 
 
 def polish(title: str) -> str:
