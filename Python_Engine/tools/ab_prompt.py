@@ -34,7 +34,7 @@ except Exception:
     pass
 
 import config
-from modules import chat_crawler, llm_prompt
+from modules import chat_crawler, llm_prompt, trigger_learner
 from modules.title_style import style_flags
 from modules.utils import containment, similarity
 from tools.score_timeline import parse_truth
@@ -69,6 +69,8 @@ def main() -> int:
     ap.add_argument("video_no")
     ap.add_argument("--n", type=int, default=20, help="몇 구간을 돌릴지")
     ap.add_argument("--truth", default=None)
+    ap.add_argument("--drop", default="",
+                    help="뺄 힌트를 쉼표로. 예: title_candidates,laugh_notes")
     args = ap.parse_args()
 
     cache = Path(f"cache/chat_{args.video_no}.json")
@@ -98,14 +100,48 @@ def main() -> int:
     if not key:
         raise SystemExit("NVIDIA_API_KEY 가 없습니다.")
 
+    # ⚠️ hints 를 안 넘기면 실제 파이프라인과 다른 결과가 나옵니다.
+    #    처음 만들 때 이걸 빼먹어서 같은 영상인데 전체 322개는 문장형 58%,
+    #    이 도구로는 20% 가 나왔습니다. pipeline.py 의 hints 와 같아야 합니다.
+    presence = trigger_learner.presence_profile(
+        chat, sorted(trigger_learner.active_aliases()))
+    broadcast_title = str((blob.get("meta") or {}).get("title") or "")
+    print(f"[맥락] 방송 제목: {broadcast_title[:50] or '(없음)'}\n")
+
     titles: list[str] = []
     t0 = time.time()
     for i, pk in enumerate(picked, 1):
         s = int(pk["start_sec"])
         e = s + config.CHUNK_DURATION_SEC
         win = [c for c in chat if s * 1000 <= c.get("offset_ms", -1) < e * 1000]
+        sliced = chat_crawler.slice_chat_around(chat, pk["start_sec"], pk["end_sec"])
+        hints = {
+            "speakers": trigger_learner.summarize_speakers([]),
+            "verbal": trigger_learner.find_verbal_triggers([]),
+            "arrival_count": pk.get("arrival_count", 0),
+            "title_candidates": trigger_learner.extract_title_candidates(sliced),
+            "broadcast_title": broadcast_title,
+            "mood": trigger_learner.summarize_mood(
+                chat_crawler.chat_between(chat, pk["start_sec"] - 600,
+                                          pk["end_sec"] + 600)),
+            "laugh_notes": trigger_learner.describe_laugh(
+                chat_crawler.chat_between(chat, pk["peak_sec"] - 30,
+                                          pk["peak_sec"] + 40))
+            if pk.get("laugh_count", 0) >= config.PEAK_LAUGH_THRESHOLD else [],
+            "presence": [
+                trigger_learner.describe_presence(presence, name, pk["start_sec"])
+                for name in (pk.get("mentions") or [])
+            ],
+            "insider_chats": [
+                c for c in sliced
+                if c.get("role") in (trigger_learner.ROLE_STREAMER,
+                                     trigger_learner.ROLE_MANAGER)
+            ],
+        }
+        for k in [x.strip() for x in args.drop.split(",") if x.strip()]:
+            hints[k] = [] if isinstance(hints.get(k), list) else ""
         try:
-            items = llm_prompt.generate_timeline_chapter(key, [], win, pk)
+            items = llm_prompt.generate_timeline_chapter(key, [], win, pk, hints=hints)
         except Exception as exc:
             print(f"  {i}/{len(picked)} 실패: {exc}")
             continue

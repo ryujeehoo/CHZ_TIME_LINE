@@ -36,6 +36,18 @@ SUB_MAX_CHILDREN = 4           # 부모당 자식 최대 개수
 # 경계값은 관측 최소보다 여유를 두고 잡았습니다.
 SECTION_MIN_ITEMS = 4          # 이보다 적은 묶음은 섹션으로 안 침
 SECTION_ATTEMPTS = 3           # 추론 모델이 JSON 없이 끝나는 날이 있어서 몇 번 더 물어봅니다
+# 섹션은 영상당 1회 호출인데 temperature 0.3 이라 같은 입력에도 답이 달라집니다.
+# 16937979(방송 제목 '트위치밈 월드컵') 실측:
+#   실제 결과물     7개   ... 【 전라모텔 】 ...            ← 월드컵 없음
+#   같은 걸 재실행  8개   ... 【 추네 버츄얼 월드컵 】 ...   ← 나옴
+# 주인장이 "2:44 에 월드컵이 들어갔어야 한다" 고 짚은 게 이것입니다. 한 번만
+# 뽑고 끝내면 운에 맡기는 셈이라, 몇 벌 뽑아서 방송 제목의 활동명이 들어간
+# 쪽을 고릅니다. 호출이 3초라 비용은 거의 없습니다.
+SECTION_PICKS = 3              # 몇 벌 뽑아서 고를지 (1 이면 예전처럼 첫 성공 채택)
+
+# 방송 제목에서 활동명을 뽑을 때 버릴 말. 사람 이름·인사는 활동이 아닙니다.
+_TITLE_NOISE = re.compile(r"\(.*?\)|\[.*?\]|\bw\.?\s*\S+|[0-9]{6}|함께|합방|방송|다시보기",
+                          re.IGNORECASE)
 
 # 2026-09-01 정답 6편(섹션 23개) 재측정. 4편만 볼 때는 최소 60분이었는데
 # 표본을 늘리니 25분·36분·10분짜리 진짜 섹션이 나왔습니다. 40분으로 자르면
@@ -287,6 +299,43 @@ def _build_listing(items: list[dict], speech: dict[int, str],
     return "\n".join(lines)
 
 
+def activity_words(vod_title: str) -> list[str]:
+    """
+    방송 제목에서 '활동' 로 쓸 만한 말만 남깁니다.
+
+      "트위치밈 월드컵 (w.춘회)"        -> ["트위치밈", "월드컵"]
+      "260824 낚시 방법 (w. 모라라...)"  -> ["낚시", "방법"]
+
+    사람 이름(w. 뒤), 괄호 안, 날짜는 활동이 아니라 버립니다.
+    """
+    if not vod_title:
+        return []
+    cleaned = _TITLE_NOISE.sub(" ", str(vod_title))
+    out = []
+    for word in cleaned.split():
+        word = word.strip("·,.!?~-_|/\\")
+        if len(word) >= 2 and word not in out:
+            out.append(word)
+    return out[:6]
+
+
+def score_sections(sections: list[dict], words: list[str]) -> tuple[int, int]:
+    """
+    (활동명을 담은 섹션 수, 전체 섹션 수) 로 점수를 냅니다.
+
+    방송 제목에 나온 활동이 섹션 제목에 하나도 없으면 그 방송의 주 활동을
+    통째로 놓친 것입니다. 그래서 그 개수를 1순위로 봅니다.
+    """
+    if not sections:
+        return (0, 0)
+    hit = 0
+    for sec in sections:
+        title = str(sec.get("title") or "")
+        if any(w in title for w in words):
+            hit += 1
+    return (hit, len(sections))
+
+
 def resolve_section_model(provider: str, model: str | None) -> tuple[str, str | None]:
     """섹션 단계에 쓸 (제공자, 모델). 전용 설정이 있으면 그걸, 없으면 소제목 것을 그대로."""
     if config.SECTION_LLM_MODEL:
@@ -313,9 +362,19 @@ def build_sections(timeline: list[dict], api_key, provider: str = "nvidia",
         return []
 
     listing = _build_listing(items, _speech_map(stt_results), chat_log)
+    words = activity_words(vod_title)
     if vod_title:
         # 방송 제목에 활동이 적혀 있는 경우가 많습니다("낚시 방법 알려드림").
-        listing = f"방송 제목: {_strip_markup(vod_title)[:80]}\n\n{listing}"
+        head = f"방송 제목: {_strip_markup(vod_title)[:80]}"
+        if words:
+            # 제목만 던져두면 LLM 이 그냥 지나칩니다. 16937979('트위치밈 월드컵')
+            # 에서 섹션 7개에 월드컵이 한 번도 안 들어간 적이 있습니다. 활동을
+            # 짚어주고 "반드시 찾아라" 고 해야 잡습니다.
+            head += ("\n이 방송의 주 활동: " + " · ".join(words)
+                     + "\n→ 이 활동을 한 구간이 반드시 섹션에 있어야 해. "
+                       "소제목에 그 말이 안 보여도, 준비·세팅·시작 얘기가 오가는 "
+                       "대목을 찾아서 그 활동 이름으로 섹션을 열어.")
+        listing = f"{head}\n\n{listing}"
 
     # 섹션만 다른 모델을 쓸 수 있습니다. 소제목용 소형 모델은 이 일을 못 합니다
     # (config.SECTION_LLM_MODEL 주석의 실측). 설정이 비어 있으면 소제목과 같은 모델.
@@ -339,16 +398,43 @@ def build_sections(timeline: list[dict], api_key, provider: str = "nvidia",
     # 추론 모델은 같은 입력에도 어떤 날은 사고 과정만 쓰다가 끝납니다.
     # 영상 하나에 한 번뿐인 호출이라 몇 번 더 물어보는 편이 쌉니다.
     # (2026-09-01 실측: 같은 목록으로 1회차 0개 / 2회차 7개)
-    for attempt in range(SECTION_ATTEMPTS):
+    if words:
+        print(f"[section] 방송 제목의 활동: {', '.join(words)}")
+
+    best: list[dict] = []
+    best_score = (-1, -1)
+    picks = max(1, SECTION_PICKS) if words else 1
+    tries = picks + SECTION_ATTEMPTS - 1      # 빈 결과가 섞여도 picks 벌은 채우게
+
+    got = 0
+    for attempt in range(tries):
+        if got >= picks:
+            break
         try:
             data = llm_prompt._post_with_retry(provider_cfg["url"], pool, payload)
             text, finish = llm_prompt._read_choice(data)
             sections = _sanitize_sections(_extract(text), items)
-            if sections:
-                return sections
-            print(f"[section] {attempt + 1}회차 빈 결과 (finish={finish})")
+            if not sections:
+                print(f"[section] {attempt + 1}회차 빈 결과 (finish={finish})")
+                continue
+            got += 1
+            score = score_sections(sections, words)
+            print(f"[section] {attempt + 1}회차 섹션 {score[1]}개 · "
+                  f"활동명 일치 {score[0]}개")
+            if score > best_score:
+                best, best_score = sections, score
+            # 활동명이 잡혔으면 더 뽑을 필요가 없습니다.
+            if score[0] > 0:
+                break
         except Exception as exc:
             print(f"[section] {attempt + 1}회차 실패: {exc}")
+
+    if best:
+        if words and best_score[0] == 0:
+            # 못 잡았어도 섹션 자체는 내보냅니다. 없는 것보다는 낫습니다.
+            print(f"[section] 방송 제목의 활동({', '.join(words)})을 "
+                  f"{got}벌 모두 못 잡았습니다. 가장 나은 것으로 진행합니다.")
+        return best
     print("[section] 섹션 없이 진행합니다.")
     return []
 

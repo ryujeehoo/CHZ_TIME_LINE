@@ -615,6 +615,32 @@ def test_style_flags_catch_llm_default_voice():
     assert style_flags("얘들아 그거 알아? 대머리독수리는 대머리대머리수리야") == []
 
 
+def test_activity_words_and_section_scoring():
+    """
+    주인장 지적: 16937979 는 방송 제목이 "트위치밈 월드컵" 인데 섹션 7개에
+    월드컵이 한 번도 안 들어갔습니다. 방송의 주 활동이 통째로 빠진 것입니다.
+
+    방송 제목에서 활동만 뽑아내고(사람 이름·날짜·괄호는 버림), 섹션 묶음이
+    그 활동을 담았는지 점수를 매겨 여러 벌 중에서 고릅니다.
+    """
+    from modules.timeline_group import activity_words, score_sections
+
+    assert activity_words("트위치밈 월드컵 (w.춘회)") == ["트위치밈", "월드컵"]
+    assert activity_words("260824 낚시 방법 (w. 모라라, 해블린, 연리)") \
+        == ["낚시", "방법"]
+    assert activity_words("") == []
+
+    words = ["트위치밈", "월드컵"]
+    good = [{"title": "버츄얼 월드컵"}, {"title": "저챗"}]
+    bad = [{"title": "전라모텔"}, {"title": "저챗"}]
+    assert score_sections(good, words) == (1, 2)
+    assert score_sections(bad, words) == (0, 2)
+    # 활동을 담은 쪽이 항상 이겨야 합니다 (섹션 수보다 우선).
+    assert score_sections(good, words) > score_sections(
+        [{"title": "a"}, {"title": "b"}, {"title": "c"}], words)
+    assert score_sections([], words) == (0, 0)
+
+
 def test_chat_author_prefix_is_stripped_but_parens_survive():
     """
     채팅을 "[시각] 작성자: 내용" 으로 넘기다 보니 LLM 이 작성자까지 베낍니다.
