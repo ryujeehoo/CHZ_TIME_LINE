@@ -66,13 +66,21 @@ h2 .n{color:#a89f95;font-weight:400;font-size:14px;margin-left:8px}
 .tag{font-size:11px;padding:2px 7px;border-radius:20px;background:#eaf2f9;color:#4a7fb5}
 .tag.ow{background:#f0efed;color:#8a8178}.tag.mg{background:#f3edf7;color:#8b6aa8}
 
-table{border-collapse:separate;border-spacing:0;width:100%;font-size:13px}
+/* 방송이 57편이 되니 표가 2339px 이라 페이지 전체가 가로로 넘쳤습니다.
+   표만 스크롤되게 하고 사람 이름 열은 왼쪽에 붙여둡니다. */
+.scroll{overflow-x:auto;overflow-y:hidden;margin:0 -22px;padding:0 22px}
+.scroll::-webkit-scrollbar{height:9px}
+.scroll::-webkit-scrollbar-thumb{background:#ddd9d4;border-radius:5px}
+table{border-collapse:separate;border-spacing:0;font-size:13px}
 th{font-weight:550;color:#8a8178;text-align:center;padding:7px 4px;font-size:11.5px;
    white-space:nowrap}
-th.who{text-align:left;padding-left:2px;min-width:92px}
+th.who{text-align:left;padding-left:2px;min-width:92px;
+       position:sticky;left:0;background:#fff;z-index:2}
 td{text-align:center;padding:6px 4px}
-td.who{text-align:left;font-weight:550;white-space:nowrap}
+td.who{text-align:left;font-weight:550;white-space:nowrap;
+       position:sticky;left:0;background:#fff;z-index:1;padding-right:12px}
 tbody tr:nth-child(even){background:#fbfaf9}
+tbody tr:nth-child(even) td.who{background:#fbfaf9}
 .cell{display:inline-block;width:22px;height:22px;border-radius:6px;background:#f0efed}
 .cell.on{background:#8fb8de}.cell.on.ow{background:#cac6c0}.cell.on.mg{background:#c0a4d2}
 .cell.on{position:relative;cursor:default}
@@ -172,8 +180,9 @@ def _table(data: dict) -> str:
             else:
                 cells.append('<td><span class="cell"></span></td>')
         body.append(f'<tr><td class="who">{_esc(p["name"])}</td>{"".join(cells)}</tr>')
-    return (f'<div class="card"><table><thead><tr><th class="who">사람</th>{head}</tr></thead>'
-            f'<tbody>{"".join(body)}</tbody></table></div>')
+    return (f'<div class="card"><div class="scroll">'
+            f'<table><thead><tr><th class="who">사람</th>{head}</tr></thead>'
+            f'<tbody>{"".join(body)}</tbody></table></div></div>')
 
 
 def _pairs(data: dict) -> str:
@@ -224,7 +233,7 @@ def render(data: dict) -> str:
 {"".join(_video_card(v) for v in videos)}
 
 <h2>누가 어느 회차에<span class="n">칸에 마우스를 올리면 들어온 시각이 나옵니다</span></h2>
-<div class="hint">가로는 날짜순입니다. 빈칸은 그 방송에 안 온 것입니다.</div>
+<div class="hint">가로는 날짜순입니다. 빈칸은 그 방송에 안 온 것입니다. 표가 넓으면 옆으로 밀어서 보세요 (사람 이름은 따라옵니다).</div>
 {_table(data)}
 
 <h2>자주 붙는 짝</h2>
