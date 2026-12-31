@@ -615,6 +615,33 @@ def test_style_flags_catch_llm_default_voice():
     assert style_flags("얘들아 그거 알아? 대머리독수리는 대머리대머리수리야") == []
 
 
+def test_chat_author_prefix_is_stripped_but_parens_survive():
+    """
+    채팅을 "[시각] 작성자: 내용" 으로 넘기다 보니 LLM 이 작성자까지 베낍니다.
+    실측(14865344): 322개 중 10개, (16937979): 113개 중 5개.
+
+    다만 괄호 접두사는 정답에서 정상으로 쓰는 표기라 살아남아야 합니다.
+    처음 만든 정규식이 "(맥락) 믿힌 살인성게다" 의 "(맥락) " 까지 떼어갔습니다.
+    """
+    from modules.title_style import polish, strip_chat_author
+
+    # 떼야 하는 것
+    assert polish("다음팟tv: 애기랑 애기엄마 타있는 좌석 다른곳 보냈는데") \
+        == "애기랑 애기엄마 타있는 좌석 다른곳 보냈는데"
+    assert polish("계춘회) 난 이딴 ㅈ같은 옷도 소화가능한 외모다") \
+        == "난 이딴 ㅈ같은 옷도 소화가능한 외모다"
+
+    # 살려야 하는 것
+    assert polish("(맥락) 믿힌 살인성게다") == "(맥락) 믿힌 살인성게다"
+    assert polish("(소리주의) 레제 생ㄹ 3일컷 할듯") == "(소리주의) 레제 생ㄹ 3일컷 할듯"
+    assert polish("쌍룡냥이 등장") == "쌍룡냥이 등장"          # 콜론이 없으면 안 건드림
+    assert polish("오늘의 결론: 안 됨") == "오늘의 결론: 안 됨"   # 앞머리에 공백이 있으면 안 건드림
+
+    # 이름 목록을 주면 그 목록에 있을 때만 뗍니다
+    assert strip_chat_author("루이에욤: 추네 배고파", {"루이에욤"}) == "추네 배고파"
+    assert strip_chat_author("루이에욤: 추네 배고파", {"딴사람"}) == "루이에욤: 추네 배고파"
+
+
 def test_style_checker_accepts_real_human_titles():
     """
     사람이 쓴 정답 타임라인을 검사기가 통과시켜야 한다. 방송별로 각각 확인한다.

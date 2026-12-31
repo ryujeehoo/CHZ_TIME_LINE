@@ -64,6 +64,17 @@ _QUOTE_LIKE = re.compile(
 
 _LEAD_JUNK = re.compile(r"^\s*(?:[-*·•]|\d+[.)])\s*")
 _LABEL_PREFIX = re.compile(r"^\s*(?:제목|title|소제목|챕터)\s*[:：]\s*", re.IGNORECASE)
+# 채팅을 "[시각] 작성자: 내용" 으로 넘기다 보니 LLM 이 작성자까지 통째로
+# 베끼는 일이 있습니다. 실측(14865344): 322개 중 11개에서 닉이 섞였고,
+# "다음팟tv: 애기랑 애기엄마 타있는 좌석..." 처럼 앞에 붙는 꼴이 대부분입니다.
+#
+# 닉네임 목록을 받아 대조하는 쪽이 정확하지만, 제목 앞머리에 붙은
+# "무언가: " 는 거의 다 이 경우입니다. 다만 정상 제목에도 콜론이 올 수
+# 있어서(예: "오늘의 결론: 안 됨") 앞부분이 짧고 공백이 없을 때만 뗍니다.
+# ⚠️ 여는 괄호를 빼먹으면 "(맥락) 믿힌 살인성게다" 의 "(맥락) " 까지 떼어갑니다.
+#    정답에는 "(소리주의) ..." 처럼 괄호 접두사가 정상으로 쓰입니다.
+_CHAT_AUTHOR_PREFIX = re.compile(
+    r"^\s*(?P<who>[^\s:：()\[\]]{2,14})\s*(?:[:：]|\)\s)\s*(?=\S)")
 _WS = re.compile(r"\s+")
 # 마침표만 떼고 ... ? ! ~ 는 살립니다 (정답에서 자주 쓰는 여운 표현)
 _TRAILING_PERIOD = re.compile(r"(?<!\.)\.\s*$|。\s*$")
@@ -157,6 +168,34 @@ FEW_SHOT_BLOCK = """[좋은 예 / 나쁜 예]
 
 
 # ---------------------------------------------------------------- 후처리
+def strip_chat_author(title: str, authors: set[str] | None = None) -> str:
+    """
+    제목 앞에 붙은 채팅 작성자 이름을 뗍니다.
+
+      "다음팟tv: 애기랑 애기엄마 타있는 좌석 다른곳 보냈는데" -> "애기랑 애기엄마 ..."
+      "계춘회) 난 이딴 ㅈ같은 옷도 소화가능한" -> "난 이딴 ㅈ같은 옷도 ..."
+
+    authors 를 주면 그 목록에 있는 이름일 때만 뗍니다(정확). 없으면 앞머리
+    모양으로 판단하는데, 떼고 남는 게 너무 짧아지면 원본을 그대로 둡니다.
+    실제 제목에도 콜론이 올 수 있기 때문입니다("오늘의 결론: 안 됨").
+    """
+    if not title:
+        return ""
+    m = _CHAT_AUTHOR_PREFIX.match(str(title))
+    if not m:
+        return str(title)
+
+    who = m.group("who")
+    if authors is not None and who not in authors:
+        return str(title)
+
+    rest = str(title)[m.end():].strip()
+    # 떼고 나서 제목이라 할 만큼 남아야 합니다.
+    if len(rest) < 4:
+        return str(title)
+    return rest
+
+
 def polish(title: str) -> str:
     """
     LLM이 준 제목을 정답 데이터의 표기 관습에 맞춥니다.
@@ -168,6 +207,7 @@ def polish(title: str) -> str:
     text = _WS.sub(" ", str(title)).strip()
     text = _LEAD_JUNK.sub("", text)
     text = _LABEL_PREFIX.sub("", text)
+    text = strip_chat_author(text)
     text = text.strip("\"'`“”‘’ ")
 
     # "고래 발견 장면" → "고래 발견"  /  "고래를 발견하는 장면" 은 그대로 둠
