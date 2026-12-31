@@ -184,6 +184,53 @@ _register_cudnn_dll_dir()
 
 
 # ==================================================================== ffmpeg 컷
+def _limit_resources() -> None:
+    """
+    컴퓨터를 독차지하지 않도록 VRAM 상한과 프로세스 우선순위를 낮춥니다.
+
+    음성 분석이 GPU 100% · VRAM 11.5/12.3GB 를 쓰는 바람에 주인장 컴퓨터가
+    렉이 걸린 적이 있습니다(2026-12-31). 돌리는 동안에도 컴퓨터를 쓸 수
+    있어야 합니다. 밤새 돌릴 때는 .env 에서 둘 다 끄면 됩니다.
+
+    둘 중 하나가 실패해도 음성 분석은 그대로 진행합니다. 속도 손잡이지
+    정확도와는 무관하기 때문입니다.
+    """
+    frac = config.GPU_MEMORY_FRACTION
+    if frac and 0 < frac < 1:
+        try:
+            import torch
+            torch.cuda.set_per_process_memory_fraction(frac)
+            total = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+            print(f"[stt] VRAM 상한 {frac:.0%} ({total * frac:.1f}GB / {total:.1f}GB)")
+        except Exception as exc:
+            print(f"[stt] VRAM 상한을 걸지 못했습니다: {exc}")
+
+    if config.LOW_PRIORITY:
+        # psutil 을 쓰면 간단하지만 이것 하나 때문에 의존성을 늘리지 않습니다.
+        # 윈도우는 ctypes 로 SetPriorityClass 를, 그 외는 os.nice 를 씁니다.
+        try:
+            if sys.platform == "win32":
+                import ctypes
+                from ctypes import wintypes
+                BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+                k32 = ctypes.windll.kernel32
+                # restype 을 지정하지 않으면 ctypes 가 핸들을 32비트 int 로
+                # 받아 64비트에서 잘립니다. 그러면 SetPriorityClass 가 조용히
+                # 0 을 돌려줍니다 (실측으로 확인).
+                k32.GetCurrentProcess.restype = wintypes.HANDLE
+                k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+                k32.SetPriorityClass.restype = wintypes.BOOL
+                if not k32.SetPriorityClass(k32.GetCurrentProcess(),
+                                            BELOW_NORMAL_PRIORITY_CLASS):
+                    raise OSError(f"SetPriorityClass 실패 "
+                                  f"(GetLastError={ctypes.get_last_error()})")
+            else:
+                os.nice(10)
+            print("[stt] 프로세스 우선순위를 낮췄습니다 (화면 버벅임 완화)")
+        except Exception as exc:
+            print(f"[stt] 우선순위를 낮추지 못했습니다: {exc}")
+
+
 def crop_audio(input_file: str, start_sec: int, duration_sec: int, output_file: str) -> str | None:
     """
     전체 오디오에서 [start_sec, start_sec+duration_sec] 구간만 잘라냅니다.
@@ -303,6 +350,7 @@ class WhisperXEngine:
             if torch.cuda.is_available():
                 self.device = "cuda"
                 self.compute_type = config.WHISPER_COMPUTE_TYPE or "float16"
+                _limit_resources()
                 return
         except ImportError:
             pass

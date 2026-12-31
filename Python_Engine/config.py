@@ -291,6 +291,24 @@ ARRIVAL_MIN_COUNT = _env_int("CHZZK_ARRIVAL_MIN", 6)
 # ---------------------------------------------------------------- STT (WhisperX)
 WHISPER_MODEL = _env_str("CHZZK_WHISPER_MODEL", "large-v2")   # medium 으로 낮추면 2배 빠름
 WHISPER_LANGUAGE = _env_str("CHZZK_WHISPER_LANG", "ko")
+# ------------------------------------------------------------------
+# 컴퓨터를 독차지하지 않게 하는 손잡이들.
+#
+# 2026-12-31: 음성 분석이 GPU 100%, VRAM 11.5/12.3GB 를 쓰는 바람에 주인장
+# 컴퓨터가 렉이 걸렸습니다. 다른 작업을 하면서 돌릴 수 있어야 합니다.
+#
+#   GPU_MEMORY_FRACTION  이 프로세스가 쓸 VRAM 상한 (0.0~1.0, 0이면 제한 없음)
+#                        0.7 이면 12.3GB 중 8.6GB 까지만 씁니다.
+#                        모자라면 batch_size 가 알아서 내려갑니다.
+#   LOW_PRIORITY         프로세스 우선순위를 낮춥니다. 화면이 버벅이는 것은
+#                        대개 CPU 경쟁 탓이라 이쪽이 체감에 더 큽니다.
+#
+# 둘 다 켜면 음성 분석 자체는 조금 느려지지만, 돌리는 동안 컴퓨터를 쓸 수
+# 있습니다. 밤새 돌릴 때는 .env 에서 꺼도 됩니다.
+# ------------------------------------------------------------------
+GPU_MEMORY_FRACTION = _env_float("CHZZK_GPU_FRACTION", 0.7)
+LOW_PRIORITY = _env_bool("CHZZK_LOW_PRIORITY", True)
+
 WHISPER_BATCH_SIZE = _env_int("CHZZK_WHISPER_BATCH", 4)       # VRAM 부족 시 자동으로 더 낮춥니다
 WHISPER_COMPUTE_TYPE = _env_str("CHZZK_COMPUTE_TYPE", "")     # 비우면 자동 선택
 # ------------------------------------------------------------------
