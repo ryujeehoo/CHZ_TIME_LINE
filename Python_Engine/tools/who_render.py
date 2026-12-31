@@ -1,0 +1,233 @@
+# -*- coding: utf-8 -*-
+"""
+who.py 가 모은 것을 한 장짜리 HTML 로 그립니다.
+
+색에 뜻을 담습니다 (주인장 취향 - 파스텔, 테두리 없이, 색마다 뜻, 포인트 하나):
+
+  파랑   동료 스트리머   <- 우리가 찾는 것
+  회색   방송 주인       <- 늘 있으니 '왔다' 가 아님
+  보라   진짜 매니저     <- 역할이 channel_manager
+  코랄   처음 들어온 순간 <- 포인트. 이 점 하나가 '디코 합류' 입니다
+
+⚠️ 치지직 VOD 의 '그 시각으로 가기' URL 형식은 확인하지 못했습니다. 그래서
+   링크는 영상으로만 보내고 시각은 글자로 같이 보여줍니다. 영상을 열면
+   크롬 확장 패널이 뜨므로 거기서 넘어갈 수 있습니다.
+"""
+from __future__ import annotations
+
+import html
+import json
+
+VOD_URL = "https://chzzk.naver.com/video/{no}"
+
+CSS = """
+*{box-sizing:border-box;margin:0;padding:0}
+body{
+  background:#faf9f7;color:#2d2a26;
+  font:15px/1.6 "Pretendard","Malgun Gothic",-apple-system,sans-serif;
+  padding:40px 28px 80px;
+}
+.wrap{max-width:1180px;margin:0 auto}
+h1{font-size:26px;font-weight:700;letter-spacing:-.02em}
+.sub{color:#8a8178;margin-top:6px;font-size:14px}
+
+.legend{display:flex;gap:18px;flex-wrap:wrap;margin:22px 0 34px;font-size:13px}
+.legend span{display:flex;align-items:center;gap:7px;color:#6b635a}
+.dot{width:11px;height:11px;border-radius:3px;flex:none}
+.dot.sv{background:#8fb8de}.dot.ow{background:#cac6c0}
+.dot.mg{background:#c0a4d2}.dot.pt{background:#e8826e;border-radius:50%}
+
+h2{font-size:17px;font-weight:650;margin:40px 0 4px;letter-spacing:-.01em}
+h2 .n{color:#a89f95;font-weight:400;font-size:14px;margin-left:8px}
+.hint{color:#9a9189;font-size:13px;margin-bottom:18px}
+
+.card{background:#fff;border-radius:14px;padding:20px 22px;margin-bottom:12px;
+      box-shadow:0 1px 3px rgba(45,42,38,.06),0 6px 18px rgba(45,42,38,.04)}
+.vtitle{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin-bottom:4px}
+.vtitle a{color:#2d2a26;text-decoration:none;font-weight:600;font-size:15px}
+.vtitle a:hover{color:#4a7fb5}
+.vmeta{color:#a89f95;font-size:12.5px}
+
+/* 사람마다 한 줄씩. 겹쳐 그렸더니 누가 누군지 안 보였습니다. */
+.gantt{margin:16px 0 0}
+.g{display:flex;align-items:center;gap:10px;padding:3px 0;font-size:13.5px}
+.g .nm{min-width:84px;font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.g .tag{flex:none}
+.lane{position:relative;flex:1;height:18px;background:#f4f2ef;border-radius:5px;min-width:120px}
+.seg{position:absolute;height:18px;border-radius:5px;background:#8fb8de;top:0}
+.seg.ow{background:#cac6c0}.seg.mg{background:#c0a4d2}
+.mark{position:absolute;width:9px;height:9px;top:4.5px;border-radius:50%;
+      background:#e8826e;margin-left:-4.5px;box-shadow:0 0 0 2.5px #fff}
+.g .tm{color:#8a8178;font-variant-numeric:tabular-nums;font-size:12px;min-width:148px;
+       text-align:right;white-space:nowrap}
+.g .cnt{color:#b5ada4;font-size:11.5px;min-width:52px;text-align:right}
+.hours{display:flex;justify-content:space-between;color:#b5ada4;font-size:11px;
+       margin:5px 0 0 94px;padding-right:206px}
+.tag{font-size:11px;padding:2px 7px;border-radius:20px;background:#eaf2f9;color:#4a7fb5}
+.tag.ow{background:#f0efed;color:#8a8178}.tag.mg{background:#f3edf7;color:#8b6aa8}
+
+table{border-collapse:separate;border-spacing:0;width:100%;font-size:13px}
+th{font-weight:550;color:#8a8178;text-align:center;padding:7px 4px;font-size:11.5px;
+   white-space:nowrap}
+th.who{text-align:left;padding-left:2px;min-width:92px}
+td{text-align:center;padding:6px 4px}
+td.who{text-align:left;font-weight:550;white-space:nowrap}
+tbody tr:nth-child(even){background:#fbfaf9}
+.cell{display:inline-block;width:22px;height:22px;border-radius:6px;background:#f0efed}
+.cell.on{background:#8fb8de}.cell.on.ow{background:#cac6c0}.cell.on.mg{background:#c0a4d2}
+.cell.on{position:relative;cursor:default}
+.pair{display:flex;align-items:center;gap:12px;padding:7px 0;font-size:14px}
+.pair .bar{height:9px;border-radius:5px;background:#8fb8de;flex:none}
+.pair .who{min-width:200px}
+.pair .n{color:#a89f95;font-size:12.5px}
+.none{color:#a89f95;font-size:13.5px;padding:6px 0}
+"""
+
+
+def _esc(s) -> str:
+    return html.escape(str(s), quote=True)
+
+
+def _hms(sec: int) -> str:
+    sec = max(0, int(sec))
+    return f"{sec // 3600:02d}:{sec % 3600 // 60:02d}:{sec % 60:02d}"
+
+
+def _kind_cls(kind: str) -> str:
+    return {"owner": "ow", "manager": "mg"}.get(kind, "sv")
+
+
+def _kind_label(kind: str) -> str:
+    return {"owner": "방송 주인", "manager": "매니저"}.get(kind, "스트리머")
+
+
+def _band(video: dict) -> str:
+    """
+    사람마다 한 줄씩 그립니다 (간트 차트 꼴).
+
+    처음에는 한 줄에 겹쳐 그렸는데 띠가 서로 덮여서 누가 누군지 안 보였습니다.
+    채팅을 한두 건만 친 사람은 폭이 0 이라 아예 사라지기도 했습니다.
+    """
+    dur = max(1, int(video.get("duration") or 0))
+    if dur <= 1:                       # 길이를 모르면 마지막 채팅까지로 봅니다
+        dur = max([g["last_sec"] for g in video["guests"]] or [1])
+
+    lines = []
+    for g in video["guests"]:
+        left = min(99.0, g["first_sec"] / dur * 100)
+        # 채팅 1~2건이면 구간이 0초라 안 보입니다. 최소 폭을 줍니다.
+        width = max(1.2, (g["last_sec"] - g["first_sec"]) / dur * 100)
+        width = min(width, 100 - left)
+        cls = _kind_cls(g["kind"])
+        tip = f'{g["name"]} · {_hms(g["first_sec"])}~{_hms(g["last_sec"])}'
+        mark = ""
+        if g["kind"] != "owner":       # 방송 주인은 '왔다' 가 아니라서 점을 안 찍습니다
+            mark = (f'<div class="mark" style="left:{left:.2f}%" '
+                    f'title="{_esc(g["name"])} 처음 — {_hms(g["first_sec"])}"></div>')
+        tag = _kind_cls(g["kind"])
+        lines.append(
+            f'<div class="g"><span class="nm" title="{_esc(g["name"])}">{_esc(g["name"])}</span>'
+            f'<span class="tag {tag if tag != "sv" else ""}">{_kind_label(g["kind"])}</span>'
+            f'<span class="lane"><span class="seg {cls}" '
+            f'style="left:{left:.2f}%;width:{width:.2f}%" title="{_esc(tip)}"></span>{mark}</span>'
+            f'<span class="tm">{_hms(g["first_sec"])} ~ {_hms(g["last_sec"])}</span>'
+            f'<span class="cnt">{g["chats"]}건</span></div>')
+
+    h = dur // 3600
+    step = 1 if h <= 8 else (2 if h <= 16 else 3)
+    ticks = "".join(f"<span>{i}h</span>" for i in range(0, h + 1, step)) if h else "<span>0</span>"
+    return (f'<div class="gantt">{"".join(lines)}</div>'
+            f'<div class="hours">{ticks}</div>')
+
+
+def _video_card(video: dict) -> str:
+    url = VOD_URL.format(no=_esc(video["video_no"]))
+    meta = " · ".join(x for x in (video.get("date") or "", video.get("channel") or "",
+                                  f'채팅 {video.get("chat_total", 0):,}개') if x)
+    return (f'<div class="card"><div class="vtitle">'
+            f'<a href="{url}" target="_blank" rel="noopener">{_esc(video["title"])}</a>'
+            f'<span class="vmeta">{_esc(meta)}</span></div>'
+            + (_band(video) if video["guests"] else '<div class="none">손님 없음</div>')
+            + '</div>')
+
+
+def _table(data: dict) -> str:
+    videos = data["videos"]
+    people = [p for p in data["people"] if p["kind"] != "owner"] + \
+             [p for p in data["people"] if p["kind"] == "owner"]
+    if not people:
+        return '<div class="card"><div class="none">아직 손님이 없습니다</div></div>'
+
+    head = "".join(f'<th title="{_esc(v["title"])}">{_esc((v.get("date") or "?")[5:])}</th>'
+                   for v in videos)
+    body = []
+    for p in people:
+        cells = []
+        for v in videos:
+            g = next((x for x in v["guests"] if x["name"] == p["name"]), None)
+            if g:
+                tip = f'{v["title"]} · {_hms(g["first_sec"])} 부터 · 채팅 {g["chats"]}건'
+                cells.append(f'<td><span class="cell on {_kind_cls(g["kind"])}" '
+                             f'title="{_esc(tip)}"></span></td>')
+            else:
+                cells.append('<td><span class="cell"></span></td>')
+        body.append(f'<tr><td class="who">{_esc(p["name"])}</td>{"".join(cells)}</tr>')
+    return (f'<div class="card"><table><thead><tr><th class="who">사람</th>{head}</tr></thead>'
+            f'<tbody>{"".join(body)}</tbody></table></div>')
+
+
+def _pairs(data: dict) -> str:
+    pairs = [x for x in data["pairs"] if x["n"] >= 1]
+    if not pairs:
+        return '<div class="card"><div class="none">같이 나온 짝이 아직 없습니다</div></div>'
+    top = max(x["n"] for x in pairs)
+    if top <= 1:
+        # 전부 1편이면 막대 길이가 다 같아서 그리는 뜻이 없습니다.
+        # 방송을 더 모아야 "자주 붙는" 이 드러납니다.
+        names = ", ".join(f'{x["a"]}+{x["b"]}' for x in pairs[:6])
+        return ('<div class="card"><div class="none">'
+                f'아직 두 번 이상 겹친 조합이 없습니다 ({len(pairs)}가지가 모두 1편). '
+                '방송을 더 모으면 여기에 자주 붙는 짝이 드러납니다.<br>'
+                f'<span style="color:#b5ada4;font-size:12.5px">지금까지: {_esc(names)} …</span>'
+                '</div></div>')
+    rows = []
+    for x in pairs[:16]:
+        w = max(10, x["n"] / top * 210)
+        rows.append(f'<div class="pair"><span class="who">{_esc(x["a"])} + {_esc(x["b"])}</span>'
+                    f'<span class="bar" style="width:{w:.0f}px"></span>'
+                    f'<span class="n">{x["n"]}편</span></div>')
+    return f'<div class="card">{"".join(rows)}</div>'
+
+
+def render(data: dict) -> str:
+    videos = data["videos"]
+    guests = [p for p in data["people"] if p["kind"] != "owner"]
+    debuts = sum(1 for v in videos for g in v["guests"] if g["kind"] != "owner")
+    summary = (f'방송 {len(videos)}편 · 다녀간 사람 {len(guests)}명 · '
+               f'들어온 순간 {debuts}번')
+    return f"""<!DOCTYPE html>
+<html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>누가 언제 왔나</title><style>{CSS}</style></head>
+<body><div class="wrap">
+<h1>누가 언제 디코에 왔나</h1>
+<div class="sub">{_esc(summary)} — 받아둔 채팅만 읽어서 만들었습니다 (음성·AI 안 씀)</div>
+<div class="legend">
+  <span><i class="dot sv"></i>동료 스트리머</span>
+  <span><i class="dot ow"></i>방송 주인 (늘 있음)</span>
+  <span><i class="dot mg"></i>진짜 매니저</span>
+  <span><i class="dot pt"></i>처음 들어온 순간</span>
+</div>
+
+<h2>언제 있었나<span class="n">띠 위에 마우스를 올리면 시각이 나옵니다</span></h2>
+<div class="hint">제목을 누르면 그 다시보기가 열립니다. 코랄색 점이 디코에 들어온 순간입니다.</div>
+{"".join(_video_card(v) for v in videos)}
+
+<h2>누가 어느 회차에<span class="n">칸에 마우스를 올리면 들어온 시각이 나옵니다</span></h2>
+<div class="hint">가로는 날짜순입니다. 빈칸은 그 방송에 안 온 것입니다.</div>
+{_table(data)}
+
+<h2>자주 붙는 짝</h2>
+<div class="hint">같은 방송에 함께 나온 횟수입니다. 방송 주인은 늘 있으니 뺐습니다.</div>
+{_pairs(data)}
+</div></body></html>"""
