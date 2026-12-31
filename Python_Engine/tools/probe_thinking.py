@@ -25,6 +25,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import requests
 
+# 콘솔이 cp949 면 한글·특수문자에서 죽습니다. -I 로 띄우면
+# PYTHONIOENCODING 이 무시되므로 여기서 직접 맞춥니다.
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+
 import config
 from modules.llm_prompt import SYSTEM_PROMPT, format_data_for_llm
 from modules.utils import extract_json_object
