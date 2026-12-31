@@ -409,6 +409,21 @@ def describe_laugh(chat_window: list[dict], limit: int = 4) -> list[str]:
     "개웃기네" 같은 평가만 남은 말은 버리고, 서술이 있는 말만 남깁니다.
     끝에 붙은 평가 꼬리("~게 개웃기네")는 떼어냅니다.
     """
+    # ⚠️ 2027-01-01: 점수가 len(text)/10 이라 길이가 곧 점수였습니다. 그래서
+    #    40자짜리 감상문만 올라오고 "음식얼빡"(5자) 같은 별명은 밀렸습니다.
+    #    실측(tools/ab_prompt.py): 이 힌트 하나가 제목 문장형 비율을 40% -> 72%
+    #    로 끌어올리고 있었습니다(정답은 10%). 주인장 말로는
+    #    "고기 푸짐한거 진짜 맛있어보인다" 가 아니라 "밥 사진" 이면 됩니다.
+    #
+    #    고친 것: 길이 점수를 12자에서 포화시키고, 여러 명이 똑같이 친 말에
+    #    가점을 줍니다. 그게 그 장면의 이름인 경우가 많습니다.
+    seen: dict[str, int] = {}
+    for chat in chat_window:
+        t = _normalize_message(chat.get("content") or chat.get("message") or "")
+        t = _EVAL_TAIL.sub("", t).strip()
+        if t:
+            seen[t] = seen.get(t, 0) + 1
+
     scored: list[tuple[float, str]] = []
     for chat in chat_window:
         text = _normalize_message(chat.get("content") or chat.get("message") or "")
@@ -419,11 +434,15 @@ def describe_laugh(chat_window: list[dict], limit: int = 4) -> list[str]:
             continue
         if not _HANGUL_TOKEN.search(text):
             continue
-        score = len(text) / 10.0
+        score = min(len(text), 12) / 10.0    # 12자 넘으면 더 안 오릅니다
         if _PREDICATE.search(text):
             score += 1.0                 # 무슨 일인지 서술하고 있음
         if text.endswith("?"):
             score += 0.5                 # 질문은 화제 그 자체인 경우가 많음
+        repeats = seen.get(text, 1)
+        if repeats >= 2:
+            # 둘 이상이 똑같이 쳤으면 그게 그 장면의 이름입니다.
+            score += min(repeats, 5) * 0.6
         scored.append((score, text))
 
     scored.sort(key=lambda x: -x[0])
