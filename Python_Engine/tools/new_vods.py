@@ -79,7 +79,12 @@ def known_channels(cache_dir: Path) -> dict[str, str]:
     return found
 
 
+CHANNEL_VIDEOS_MAX = 40        # 넘기면 치지직이 빈 목록을 돌려줍니다
+
+
 def channel_videos(channel_id: str, size: int = 20) -> list[dict]:
+    # size=60 으로 불렀더니 오류 없이 0편이 와서, 17개 채널이 전부 비어 보였습니다.
+    size = min(size, CHANNEL_VIDEOS_MAX)
     data = _get(CHANNEL_VIDEOS.format(cid=channel_id), size=size).get("data") or []
     return [{"video_no": str(v.get("videoNo")),
              "title": str(v.get("videoTitle") or ""),
