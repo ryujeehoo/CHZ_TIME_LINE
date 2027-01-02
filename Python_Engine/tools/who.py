@@ -36,7 +36,10 @@ from modules.utils import sec_to_hms              # noqa: E402
 
 # 방송 주인은 처음부터 있으니 '왔다' 가 아닙니다. 00:00:03 에 잡히던 게 이것입니다.
 OWNER_ROLE = "streamer"
-GUEST_ROLES = ("streaming_chat_manager", "streaming_channel_manager")
+# 진짜 매니저(streaming_channel_manager)는 뺍니다.
+# 주인장: "ㄹㅇ 매니저는 좀 필요없긴한대" / "이설화는 스트리머가 아닌데" (2027-01-02)
+# 보고 싶은 건 동료 스트리머가 디코에 들어온 순간입니다.
+GUEST_ROLES = ("streaming_chat_manager",)
 # 진짜 매니저와 동료 스트리머를 가르는 역할 이름
 REAL_MANAGER_ROLE = "streaming_channel_manager"
 
@@ -64,11 +67,72 @@ def _load_caches(cache_dir: Path) -> list[dict]:
     return out
 
 
-def collect(videos: list[dict]) -> dict:
+FOLLOWER_FLOOR = 1000          # 이 아래면 스트리머로 안 봅니다
+CHANNEL_CACHE = "channel_followers.json"
+SEARCH_URL = "https://api.chzzk.naver.com/service/v1/search/channels"
+
+
+def followers(names: list[str], cache_dir: Path) -> dict[str, int]:
+    """이름으로 치지직 채널을 찾아 팔로워 수를 돌려줍니다.
+
+    치지직 역할값은 동료 스트리머와 매니저가 똑같이 streaming_chat_manager 라서
+    역할만으로는 못 가릅니다. 주인장: "야튀 디그컷 먼지덩이는 그냥 매니저 아님?"
+    (2027-01-02) — 실제로 digCutter 는 채널이 없고 먼지덩이는 팔로워 7명,
+    야튀는 1만 명이었습니다. 그래서 채널이 있는지로 가릅니다.
+    한 번 찾은 것은 파일에 적어두고 다시 묻지 않습니다.
+    """
+    import json as _json
+    path = cache_dir / CHANNEL_CACHE
+    known: dict[str, int] = {}
+    if path.exists():
+        try:
+            known = _json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            known = {}
+
+    missing = [n for n in names if n not in known]
+    if missing:
+        import time
+        import requests
+        head = {"User-Agent": "Mozilla/5.0", "Referer": "https://chzzk.naver.com/"}
+        for name in missing:
+            # "연 리" 는 검색이 안 되고 "연리" 는 3만 명입니다. 띄어쓰기를 뺍니다.
+            key = name.replace(" ", "")
+            best = 0
+            try:
+                r = requests.get(SEARCH_URL, params={"keyword": key, "size": 5},
+                                 headers=head, timeout=10)
+                for hit in (r.json().get("content") or {}).get("data") or []:
+                    ch = hit.get("channel", hit)
+                    if (ch.get("channelName") or "").replace(" ", "") == key:
+                        best = max(best, int(ch.get("followerCount") or 0))
+            except Exception:
+                best = -1          # 조회 실패. 다음에 다시 물어봅니다
+            known[name] = best
+            time.sleep(0.25)
+        keep = {k: v for k, v in known.items() if v >= 0}
+        path.write_text(_json.dumps(keep, ensure_ascii=False, indent=1), encoding="utf-8")
+    return known
+
+
+def collect(videos: list[dict], fans: dict[str, int] | None = None) -> dict:
     """영상마다 '누가 언제부터 언제까지 있었나' 를 뽑습니다."""
     people: dict[str, dict] = {}
     pairs: Counter = Counter()
     rows = []
+
+    # 띄어쓰기만 다른 표기를 모읍니다. 많이 쓰인 표기를 대표로 삼습니다.
+    seen: Counter = Counter()
+    for vid in videos:
+        for chat in vid["chat"]:
+            if str(chat.get("role") or "") in GUEST_ROLES or \
+               str(chat.get("role") or "") == OWNER_ROLE:
+                n = str(chat.get("author") or "").strip()
+                if n:
+                    seen[n] += 1
+    alias: dict[str, str] = {}
+    for n, _ in seen.most_common():
+        alias.setdefault(n.replace(" ", ""), n)
 
     for vid in videos:
         # 한 사람이 그 방송에서 친 채팅의 처음·끝·횟수
@@ -81,6 +145,9 @@ def collect(videos: list[dict]) -> dict:
             name = str(chat.get("author") or "").strip()
             if not name:
                 continue
+            # "연리" 와 "연 리" 가 따로 잡혔습니다. 같은 채널(팔로워 3만)입니다.
+            # 띄어쓰기만 다른 표기를 하나로 모읍니다.
+            name = alias.get(name.replace(" ", ""), name)
             sec = int(chat.get("offset_ms", 0)) // 1000
             s = span[name]
             if s["first"] is None or sec < s["first"]:
@@ -91,8 +158,14 @@ def collect(videos: list[dict]) -> dict:
 
         guests = []
         for name, s in span.items():
-            kind = ("owner" if s["role"] == OWNER_ROLE else
-                    "manager" if s["role"] == REAL_MANAGER_ROLE else "streamer")
+            if s["role"] == OWNER_ROLE:
+                kind = "owner"
+            elif s["role"] == REAL_MANAGER_ROLE:
+                kind = "manager"
+            elif fans is not None and fans.get(name, 0) < FOLLOWER_FLOOR:
+                kind = "manager"           # 채널이 없거나 팔로워가 거의 없음
+            else:
+                kind = "streamer"
             entry = {
                 "name": name,
                 "kind": kind,
@@ -139,7 +212,14 @@ def main() -> int:
         print("받아둔 채팅이 없습니다. 먼저 영상을 한 번 돌려주세요.")
         return 1
 
-    data = collect(videos)
+    # 동료 스트리머인지 그냥 매니저인지는 채널이 있는지로 가릅니다.
+    names = sorted({
+        str(c.get("author") or "").strip()
+        for v in videos for c in v["chat"]
+        if str(c.get("role") or "") in GUEST_ROLES and str(c.get("author") or "").strip()
+    })
+    fans = followers(names, Path(config.CACHE_DIR))
+    data = collect(videos, fans)
     if args.json:
         print(json.dumps(data, ensure_ascii=False, indent=2)[:4000])
         return 0

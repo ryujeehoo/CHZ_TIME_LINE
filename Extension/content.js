@@ -560,6 +560,43 @@
     });
   }
 
+  /**
+   * 주소의 #t= 를 읽어 그 시각으로 보냅니다. 1:23:45 / 83m / 5025 다 받습니다.
+   * 플레이어가 늦게 뜨므로 나타날 때까지 잠깐 기다립니다.
+   */
+  function seekFromHash() {
+    const raw = (location.hash.match(/[#&]t=([^&]+)/) || [])[1];
+    if (!raw) return;
+    const text = decodeURIComponent(raw).trim();
+    let seconds = NaN;
+    if (/^\d+$/.test(text)) {
+      seconds = Number(text);
+    } else if (/^(\d+:)?\d{1,2}:\d{2}$/.test(text)) {
+      const parts = text.split(':').map(Number);
+      seconds = parts.length === 3
+        ? parts[0] * 3600 + parts[1] * 60 + parts[2]
+        : parts[0] * 60 + parts[1];
+    } else {
+      const m = text.match(/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/);
+      if (m && (m[1] || m[2] || m[3])) {
+        seconds = Number(m[1] || 0) * 3600 + Number(m[2] || 0) * 60 + Number(m[3] || 0);
+      }
+    }
+    if (!Number.isFinite(seconds) || seconds < 0) return;
+
+    let tries = 0;
+    const timer = setInterval(() => {
+      const video = getVideoEl();
+      // readyState 1 이상이어야 currentTime 이 먹습니다. 아니면 0 으로 돌아갑니다.
+      if (video && video.readyState >= 1) {
+        clearInterval(timer);
+        seekVideo(seconds);
+      } else if (++tries > 40) {          // 20초까지만 기다립니다
+        clearInterval(timer);
+      }
+    }, 500);
+  }
+
   function seekVideo(seconds) {
     const video = getVideoEl();
     if (!video) {
@@ -1021,6 +1058,13 @@
 
     buildPanel();
     showView('idle');
+
+    // 주소 끝의 #t=초 로 그 시각에서 시작합니다.
+    //   https://chzzk.naver.com/video/16937979#t=8550
+    // 치지직 자체에는 시각 파라미터가 없습니다(공개된 것을 찾지 못했습니다).
+    // 대신 우리가 읽습니다. tools/who.py 가 만드는 대시보드가 이 꼴로 겁니다.
+    // 주인장: "동영상 접속해도 그 상황으로 자동 점프 안됨" (2027-01-02)
+    seekFromHash();
 
     const saved = await send('settings');
     if (saved.ok) applyOpacity(saved.data.panelOpacity);
