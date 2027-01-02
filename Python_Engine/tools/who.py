@@ -68,6 +68,9 @@ def _load_caches(cache_dir: Path) -> list[dict]:
 
 
 FOLLOWER_FLOOR = 1000          # 이 아래면 스트리머로 안 봅니다
+# 채팅 뱃지가 봇에도 달립니다. 픽셀봇이 32편에 나와서 짝 분석을 망치고 있었습니다.
+# 주인장: "일단 bot은 걸르죠. bot은 필요 없고" (2027-01-02)
+BOT_MARKS = ("봇", "bot")
 CHANNEL_CACHE = "channel_followers.json"
 SEARCH_URL = "https://api.chzzk.naver.com/service/v1/search/channels"
 
@@ -115,11 +118,51 @@ def followers(names: list[str], cache_dir: Path) -> dict[str, int]:
     return known
 
 
-def collect(videos: list[dict], fans: dict[str, int] | None = None) -> dict:
-    """영상마다 '누가 언제부터 언제까지 있었나' 를 뽑습니다."""
+ROSTER_FILE = "roster.txt"
+
+
+def read_roster(base: Path) -> tuple[set[str], set[str]]:
+    """명단 파일을 읽습니다. (방송 주인, 손님) 두 벌을 돌려줍니다.
+
+    주인장: "일단 나한테 허락받고 추가하자야" (2027-01-02)
+    뱃지만 보고 자동으로 넣었더니 78명이 됐습니다. 그래서 명단을 둡니다.
+    파일이 없으면 빈 것을 주고, 부르는 쪽에서 예전처럼 전부 셉니다.
+    """
+    path = base / ROSTER_FILE
+    owners: set[str] = set()
+    guests: set[str] = set()
+    if not path.exists():
+        return owners, guests
+    bucket = guests
+    for line in io.open(path, encoding="utf-8"):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            bucket = owners if "방송" in line else guests
+            continue
+        bucket.add(line.replace(" ", ""))
+    # 방송 주인은 서로의 방송에 손님으로도 갑니다. 따로 안 적어도 손님으로 셉니다.
+    return owners, guests | owners
+
+
+def is_bot(name: str) -> bool:
+    """이름에 봇이 들어가면 봇으로 봅니다. 픽셀봇, 악몽봇 같은 것들."""
+    low = name.replace(" ", "").lower()
+    return any(m.lower() in low for m in BOT_MARKS)
+
+
+def collect(videos: list[dict], fans: dict[str, int] | None = None,
+            roster: set[str] | None = None) -> dict:
+    """영상마다 '누가 언제부터 언제까지 있었나' 를 뽑습니다.
+
+    roster 를 주면 거기 없는 사람은 손님으로 안 치고 '후보' 로만 모읍니다.
+    """
     people: dict[str, dict] = {}
     pairs: Counter = Counter()
     rows = []
+    waiting: Counter = Counter()          # 명단에 없는 사람 - 방송 편수
+    waiting_chats: Counter = Counter()
 
     # 띄어쓰기만 다른 표기를 모읍니다. 많이 쓰인 표기를 대표로 삼습니다.
     seen: Counter = Counter()
@@ -148,6 +191,8 @@ def collect(videos: list[dict], fans: dict[str, int] | None = None) -> dict:
             # "연리" 와 "연 리" 가 따로 잡혔습니다. 같은 채널(팔로워 3만)입니다.
             # 띄어쓰기만 다른 표기를 하나로 모읍니다.
             name = alias.get(name.replace(" ", ""), name)
+            if is_bot(name) and role != OWNER_ROLE:
+                continue                   # 방송 주인이 봇 이름이면 그건 사람입니다
             sec = int(chat.get("offset_ms", 0)) // 1000
             s = span[name]
             if s["first"] is None or sec < s["first"]:
@@ -164,6 +209,11 @@ def collect(videos: list[dict], fans: dict[str, int] | None = None) -> dict:
                 kind = "manager"
             elif fans is not None and fans.get(name, 0) < FOLLOWER_FLOOR:
                 kind = "manager"           # 채널이 없거나 팔로워가 거의 없음
+            elif roster is not None and name.replace(" ", "") not in roster:
+                # 명단 밖입니다. 대시보드에는 안 넣고 후보로만 셉니다.
+                waiting[name] += 1
+                waiting_chats[name] += s["count"]
+                continue
             else:
                 kind = "streamer"
             entry = {
@@ -183,7 +233,8 @@ def collect(videos: list[dict], fans: dict[str, int] | None = None) -> dict:
 
         guests.sort(key=lambda g: g["first_sec"])
         # 같이 나온 짝 (방송 주인은 빼고 - 늘 있으니 짝이 아닙니다)
-        names = sorted(g["name"] for g in guests if g["kind"] != "owner")
+        # 매니저도 뺍니다. 여구리구리(팔로워 16명)가 짝 3위로 올라와 있었습니다.
+        names = sorted(g["name"] for g in guests if g["kind"] == "streamer")
         for i, a in enumerate(names):
             for b in names[i + 1:]:
                 pairs[(a, b)] += 1
@@ -197,6 +248,9 @@ def collect(videos: list[dict], fans: dict[str, int] | None = None) -> dict:
         "videos": rows,
         "people": sorted(people.values(), key=lambda p: (-p["videos"], -p["chats"])),
         "pairs": [{"a": a, "b": b, "n": n} for (a, b), n in pairs.most_common(40)],
+        # 명단에 없어서 뺀 사람들. 주인장이 보고 고르라고 남겨둡니다.
+        "waiting": [{"name": n, "videos": v, "chats": waiting_chats[n]}
+                    for n, v in waiting.most_common()],
     }
 
 
@@ -219,7 +273,19 @@ def main() -> int:
         if str(c.get("role") or "") in GUEST_ROLES and str(c.get("author") or "").strip()
     })
     fans = followers(names, Path(config.CACHE_DIR))
-    data = collect(videos, fans)
+
+    base = Path(__file__).resolve().parent.parent
+    owners, guests = read_roster(base)
+    if owners:
+        # 명단 밖 주인의 방송은 대시보드에서 통째로 뺍니다. 캐시는 그대로 둡니다.
+        before = len(videos)
+        videos = [v for v in videos if any(
+            str(c.get("role") or "") == OWNER_ROLE
+            and str(c.get("author") or "").strip().replace(" ", "") in owners
+            for c in v["chat"])]
+        print(f"명단: 방송 주인 {len(owners)}명 · 손님 {len(guests)}명"
+              f" (방송 {before}편 중 {len(videos)}편 남음)")
+    data = collect(videos, fans, guests or None)
     if args.json:
         print(json.dumps(data, ensure_ascii=False, indent=2)[:4000])
         return 0
@@ -229,7 +295,7 @@ def main() -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     io.open(out, "w", encoding="utf-8").write(render(data))
 
-    g = sum(1 for p in data["people"] if p["kind"] != "owner")
+    g = sum(1 for p in data["people"] if p["kind"] == "streamer")
     print(f"방송 {len(data['videos'])}편 · 손님 {g}명 · 짝 {len(data['pairs'])}가지")
     print(f"저장: {out}")
     if args.open:

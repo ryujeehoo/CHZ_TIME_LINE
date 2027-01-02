@@ -46,7 +46,8 @@ body{
 .marks .who button.on i{color:#6a9bd4}
 .marks .all{color:#a8a29c;font-size:12px}
 @media (max-width:900px){
-  .wrap{grid-template-columns:1fr;gap:12px}
+  /* 1fr 로 뒀더니 넓은 표가 컬럼을 9000px 로 밀어냈습니다. minmax(0,...) 이라야 안에서 스크롤됩니다. */
+  .wrap{grid-template-columns:minmax(0,1fr);gap:12px}
   .marks{position:static}
   /* 사람 24명을 세로로 펼쳤더니 본문이 화면 밖으로 밀려났습니다. */
   .marks .sec{margin:0 0 8px}
@@ -133,6 +134,18 @@ tbody tr:nth-child(even) td.who{background:#fbfaf9}
 .pair .who{min-width:200px}
 .pair .n{color:#a89f95;font-size:12.5px}
 .none{color:#a89f95;font-size:13.5px;padding:6px 0}
+
+.wait{padding:6px 14px}
+table.wt{width:100%;font-size:13px}
+.wt td{padding:4px 6px;border:0}
+.wt .wn{white-space:nowrap;color:#3b352f}
+.wt .wb{width:100%}
+.wt .wv,.wt .wc{white-space:nowrap;text-align:right;color:#9a9089;font-size:12px}
+.wbar{display:block;height:9px;border-radius:5px;background:#cfe3d6}
+.wbar.thin{background:#ece8e3}
+.wt tr.thin .wn{color:#aaa29a}
+#wait .n{color:#9a9089}
+code{background:#f4f2ef;border-radius:4px;padding:1px 5px;font-size:12px}
 """
 
 
@@ -210,9 +223,10 @@ def _video_card(video: dict) -> str:
                                   f'채팅 {video.get("chat_total", 0):,}개') if x)
     # U+0001 을 구분자로 썼더니 브라우저가 지워서 57편 중 1편만 걸렸습니다.
     # HTML 에 못 쓰는 문자입니다. JSON 으로 담습니다.
-    who = json.dumps([g["name"] for g in video["guests"] if g["kind"] != "owner"],
+    who = json.dumps([g["name"] for g in video["guests"] if g["kind"] == "streamer"],
                      ensure_ascii=False)
-    n = sum(1 for g in video["guests"] if g["kind"] != "owner")
+    # 매니저는 보이기만 하고 안 셉니다. digCutter 둘뿐인 방송이 "2명" 이었습니다.
+    n = sum(1 for g in video["guests"] if g["kind"] == "streamer")
     return (f'<div class="card vid" data-who="{_esc(who)}"><div class="vtitle">'
             f'<span class="cntbadge">{n}명</span>'
             f'<a href="{url}" target="_blank" rel="noopener">{_esc(video["title"])}</a>'
@@ -222,7 +236,12 @@ def _video_card(video: dict) -> str:
 
 
 def _table(data: dict) -> str:
-    videos = data["videos"]
+    # 손님이 아무도 안 온 방송은 빈 열이라 뜻이 없습니다.
+    # 225편을 다 넣었더니 표가 9000px 이 되어 페이지를 밀어냈습니다.
+    videos = [v for v in data["videos"]
+              if any(g["kind"] == "streamer" for g in v["guests"])]
+    if not videos:
+        return '<div class="card"><div class="none">손님이 온 방송이 없습니다</div></div>'
     people = [p for p in data["people"] if p["kind"] != "owner"] + \
              [p for p in data["people"] if p["kind"] == "owner"]
     if not people:
@@ -276,7 +295,7 @@ def _by_month(videos: list[dict]) -> str:
     손님이 아무도 안 온 방송은 뺍니다. 볼 이유가 없습니다.
     """
     live = [v for v in videos
-            if any(g["kind"] != "owner" for g in v["guests"])]
+            if any(g["kind"] == "streamer" for g in v["guests"])]
     if not live:
         return '<div class="card"><div class="none">손님이 온 방송이 없습니다</div></div>'
 
@@ -288,7 +307,7 @@ def _by_month(videos: list[dict]) -> str:
     biggest = max(groups, key=lambda k: len(groups[k]))
     out = []
     for i, (month, items) in enumerate(groups.items()):
-        heads = sum(sum(1 for g in v["guests"] if g["kind"] != "owner") for v in items)
+        heads = sum(sum(1 for g in v["guests"] if g["kind"] == "streamer") for v in items)
         label = f'{month[:4]}년 {month[5:7]}월' if "?" not in month else "날짜 모름"
         # 방송이 제일 많은 달을 펼칩니다. 첫 달만 펼쳤더니 1편짜리가 열리고
         # 14편짜리가 접혀 있었습니다.
@@ -297,6 +316,32 @@ def _by_month(videos: list[dict]) -> str:
             f'<details class="mon"{op}><summary>{label}'
             f'<span class="ms">방송 {len(items)}편 · 들어온 순간 {heads}번</span></summary>'
             + "".join(_video_card(v) for v in items) + '</details>')
+    return "".join(out)
+
+
+def _waiting(data: dict) -> str:
+    """명단에 없어서 뺀 사람입니다.
+
+    주인장: "점점점 늘어나는 거야 ... 일단 나한테 허락받고 추가하자야" (2027-01-02)
+    그래서 자동으로 넣지 않고 여기 쌓아만 둡니다. roster.txt 에 이름을 적으면
+    다음 번부터 위쪽 대시보드에 나옵니다.
+    """
+    rows = data.get("waiting") or []
+    if not rows:
+        return ('<div class="card"><div class="none">'
+                '명단 밖에서 새로 잡힌 사람이 없습니다</div></div>')
+    # 많이 나온 사람이 위로 옵니다. 1편 1줄짜리는 아래로 밀립니다.
+    top = max(r["videos"] for r in rows)
+    out = ['<div class="card wait"><table class="wt"><tbody>']
+    for r in rows:
+        w = max(4, round(r["videos"] / top * 100))
+        thin = " thin" if r["videos"] == 1 and r["chats"] <= 3 else ""
+        out.append(
+            f'<tr class="{thin.strip()}"><td class="wn">{_esc(r["name"])}</td>'
+            f'<td class="wb"><span class="wbar{thin}" style="width:{w}%"></span></td>'
+            f'<td class="wv">{r["videos"]}편</td>'
+            f'<td class="wc">{r["chats"]}줄</td></tr>')
+    out.append('</tbody></table></div>')
     return "".join(out)
 
 
@@ -322,6 +367,7 @@ def _marks(data: dict) -> str:
         '<a href="#when">언제 있었나</a>'
         '<a href="#grid">누가 어느 회차에</a>'
         '<a href="#pair">자주 붙는 짝</a>'
+        '<a href="#wait">명단 밖 후보</a>'
         '</div>'
         '<div class="sec">'
         '<div class="ttl">누구만 볼까</div>'
@@ -363,8 +409,8 @@ SCRIPT = """
 
 def render(data: dict) -> str:
     videos = data["videos"]
-    guests = [p for p in data["people"] if p["kind"] != "owner"]
-    debuts = sum(1 for v in videos for g in v["guests"] if g["kind"] != "owner")
+    guests = [p for p in data["people"] if p["kind"] == "streamer"]
+    debuts = sum(1 for v in videos for g in v["guests"] if g["kind"] == "streamer")
     summary = (f'방송 {len(videos)}편 · 다녀간 사람 {len(guests)}명 · '
                f'들어온 순간 {debuts}번')
     return f"""<!DOCTYPE html>
@@ -395,4 +441,8 @@ def render(data: dict) -> str:
 <h2 id="pair">자주 붙는 짝</h2>
 <div class="hint">같은 방송에 함께 나온 횟수입니다. 방송 주인은 늘 있으니 뺐습니다.</div>
 {_pairs(data)}
+
+<h2 id="wait">명단 밖 후보<span class="n">{len(data.get("waiting") or [])}명</span></h2>
+<div class="hint">뱃지는 달렸지만 <code>roster.txt</code> 에 없어서 위쪽에는 안 넣은 사람입니다. 흐린 줄은 1편에 3줄 이하로, 디코에 들어온 게 아니라 채팅창에 인사만 하고 간 쪽에 가깝습니다. 넣고 싶은 이름을 <code>roster.txt</code> 의 <code>[손님]</code> 아래에 적으면 다음 번부터 올라옵니다.</div>
+{_waiting(data)}
 </main></div><script>{SCRIPT}</script></body></html>"""
